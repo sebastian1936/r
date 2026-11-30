@@ -10,6 +10,8 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 
 /**
@@ -31,6 +33,13 @@ private const val FOCUS_WAIT_FALLBACK_MS = 2_000L
  * 该超时后回退旧路径（锁屏之上直弹+30s 自毁补弹），不死等。
  */
 private const val DISMISS_FALLBACK_MS = 8_000L
+
+/**
+ * 系统确认框结果极速返回阈值：低于该耗时且无障碍本轮从未见到确认框窗口，
+ * 判定为 ROM 静默拒弹（vivo Android16 实测 177ms 返回 resultCode=0），
+ * 而非用户主动取消——前者安排有限自动重试，后者只保留通知等人。
+ */
+private const val SILENT_REJECT_FAST_RETURN_MS = 1_500L
 
 /**
  * 发起系统录屏确认框的透明页。
@@ -60,6 +69,7 @@ class PermissionRequestTransparentActivity: Activity() {
     private val focusFallback = Runnable {
         if (launchPendingFocus && !captureLaunched) {
             Log.i(logTag, "等待窗口焦点 ${FOCUS_WAIT_FALLBACK_MS}ms 超时，直接发起录屏确认框")
+            traceDiag("焦点兜底 ${FOCUS_WAIT_FALLBACK_MS}ms 超时，直接发起确认框 entry=$recoveryEntry")
             launchCaptureIntent()
         }
     }
@@ -68,8 +78,33 @@ class PermissionRequestTransparentActivity: Activity() {
     private val dismissFallback = Runnable {
         if (!captureLaunched && !launchPendingFocus) {
             Log.i(logTag, "解散锁屏 ${DISMISS_FALLBACK_MS}ms 无回调，回退锁屏之上直弹")
+            traceDiag("解散锁屏兜底 ${DISMISS_FALLBACK_MS}ms 无回调，回退锁屏之上直弹 entry=$recoveryEntry")
             scheduleCaptureAfterFocus()
         }
+    }
+
+    /** 统一诊断出口：所有透明页埋点进同一份 192KB 环形缓冲，手动上传即可回看 */
+    private fun traceDiag(text: String) {
+        runCatching {
+            com.starcaretech.a.adb.AdbAuthManager.trace(applicationContext, "录屏透明页：$text")
+        }
+    }
+
+    /**
+     * 入口完整现场快照：谁拉的、有没有可信会话、闸门/锁屏/电源/前台/FSI 各是什么态，
+     * 一条日志回答"透明页为什么被挡回/为什么弹不出框"，无需复现抓 logcat。
+     */
+    private fun traceEntrySnapshot(gate: String) {
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        traceDiag(
+            "入口快照 entry=$recoveryEntry gate=$gate " +
+                "hasActive=${MainService.hasActiveProjection()} " +
+                "locked=${km?.isKeyguardLocked} interactive=${pm?.isInteractive} " +
+                "fg=${MainApplication.isAppForeground} " +
+                "fsi=${EnvCheckManager.canUseFullScreenIntent(this)} " +
+                "bootAuto=${intent.getBooleanExtra(EXT_BOOT_AUTO_CONSENT, false)}"
+        )
     }
 
     /** 授权结果已交给 MainService 处理，闸门由服务端释放；否则本页销毁时自行释放 */
@@ -81,6 +116,12 @@ class PermissionRequestTransparentActivity: Activity() {
     /** 已请求解散锁屏/等待成为顶级前台，窗口拿到焦点后再发起 */
     private var launchPendingFocus = false
 
+    /** 本次拉起来源（notice/fg_auto/boot_auto/shell/unknown），MainService am start 时写入 */
+    private var recoveryEntry: String = "unknown"
+
+    /** 系统确认框发起时刻，onActivityResult 据此计算返回耗时识别极速静默拒绝 */
+    private var captureLaunchElapsedMs = 0L
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Log.d(logTag, "onCreate PermissionRequestTransparentActivity: intent.action: ${intent.action}")
@@ -90,6 +131,8 @@ class PermissionRequestTransparentActivity: Activity() {
             finish()
             return
         }
+        // 拉起来源：notice=通知点击/FSI 展开，fg_auto=前台自动，boot_auto=开机武装，shell=ADB 拉起
+        recoveryEntry = intent.getStringExtra(EXT_RECOVERY_ENTRY) ?: "unknown"
         // 导出组件（供 ADB shell am start 无人值守拉起）后的来源审计：
         // referrer 为 null 是 shell/通知/内部启动的常态，仅留痕不拦截——
         // 本页不直接授予任何权限，最终系统确认框仍需人工/无障碍点击。
@@ -105,21 +148,19 @@ class PermissionRequestTransparentActivity: Activity() {
         // 并把整个 App 带到前台（MIUI/OriginOS 上表现为"一被远程就弹前台"）。
         if (MainService.hasActiveProjection()) {
             Log.i(logTag, "录屏会话已存活，忽略重复的授权请求，直接关闭透明页")
-            com.starcaretech.a.adb.AdbAuthManager.trace(
-                applicationContext, "录屏透明页：会话已存活，跳过重复弹窗直接 finish")
+            traceEntrySnapshot("active_projection_finish")
             finish()
             return
         }
         if (!MainService.beginProjectionRequest()) {
             // 已有授权请求在途（重复实例/重入触发）：不做任何事直接关掉
             Log.i(logTag, "授权请求已在途，关闭重复的透明页")
-            com.starcaretech.a.adb.AdbAuthManager.trace(
-                applicationContext, "录屏透明页：闸门未抢到，直接 finish")
+            traceEntrySnapshot("gate_busy_finish")
             finish()
             return
         }
-        com.starcaretech.a.adb.AdbAuthManager.trace(
-            applicationContext, "录屏透明页：开始授权流程（等待自动点击闸门 20s）")
+        traceEntrySnapshot("gate_acquired")
+        traceDiag("开始授权流程（等待自动点击闸门 20s）")
 
         // 锁屏恢复场景：点亮屏幕并把本页显示在锁屏之上（无密码锁屏随后会用
         // requestDismissKeyguard 解散；有密码锁屏仍需先解锁，这是系统安全边界）
@@ -266,6 +307,9 @@ class PermissionRequestTransparentActivity: Activity() {
         captureLaunched = true
         launchPendingFocus = false
         autoFinishHandler.removeCallbacks(focusFallback)
+        // 记录发起时刻：结果返回耗时是区分"用户取消"与"系统静默拒弹"的核心证据
+        captureLaunchElapsedMs = SystemClock.elapsedRealtime()
+        traceDiag("launchCaptureIntent 发起系统确认框 entry=$recoveryEntry")
 
         // 点击闸门在确认框真正发起时才开：解散锁屏/等焦点的耗时不吞 20s TTL
         InputService.beginConsentWait()
@@ -304,17 +348,38 @@ class PermissionRequestTransparentActivity: Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         autoFinishHandler.removeCallbacks(bootAutoFinish)
         if (requestCode == REQ_REQUEST_MEDIA_PROJECTION) {
-            com.starcaretech.a.adb.AdbAuthManager.trace(
-                applicationContext,
-                "录屏确认框结果: resultCode=$resultCode data=${data != null}")
-            // 系统确认框已有结果，立即关闭闸门
+            // 系统确认框已有结果，立即关闭闸门（endConsentWait 内的结束汇总
+            // 会输出 dialogEverSeen 与窗口快照，静态标志本身不复位，仍可读取）
             InputService.endConsentWait()
             if (resultCode == RESULT_OK && data != null) {
+                traceDiag(
+                    "授权成功 返回耗时=${SystemClock.elapsedRealtime() - captureLaunchElapsedMs}ms " +
+                        "entry=$recoveryEntry"
+                )
                 // 授权成功：闸门保持到 MainService 处理完 ACT_INIT 再释放，
                 // 防止处理间隙其它触发源又弹一个
                 handedOffToService = true
                 launchService(data)
             } else {
+                // 失败定性：极速返回 + 无障碍本轮从未见到确认框窗口 = ROM 静默拒弹；
+                // 框真实出现过则是用户取消/控件没识别到，只保留通知不自动重试
+                val elapsed = SystemClock.elapsedRealtime() - captureLaunchElapsedMs
+                val dialogSeen = InputService.wasProjectionDialogEverSeen()
+                val silentReject = !dialogSeen && elapsed <= SILENT_REJECT_FAST_RETURN_MS
+                traceDiag(
+                    "授权失败 resultCode=$resultCode data=${data != null} " +
+                        "返回耗时=${elapsed}ms dialogEverSeen=$dialogSeen " +
+                        "silentReject=$silentReject entry=$recoveryEntry"
+                )
+                if (silentReject) {
+                    // 交 Service 按上限/闸门/熔断安排有限重试，达上限转 reauth_silent_reject_fused
+                    runCatching {
+                        com.starcaretech.a.adb.DiagUploader.reportAsync(
+                            applicationContext, "capture_stall", "reauth_silent_reject"
+                        )
+                    }
+                    MainService.scheduleProjectionReauthRetryExternal()
+                }
                 setResult(RES_FAILED)
                 MainService.endProjectionRequest()
             }

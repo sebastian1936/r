@@ -83,6 +83,19 @@ const val ZERO_FRAME_REAUTH_MAX = 2
 /** 熔断后零帧现场的上报节流，避免看门狗每 tick 刷一条 */
 const val ZERO_FRAME_FUSED_REPORT_INTERVAL_MS = 60_000L
 
+/**
+ * 新 projection 代次建立后、首帧到达前的"启动宽限"：宽限内未验证会话仍视为
+ * 存活，防止刚授权成功、首批帧尚在路上（正常 1~2s）的新会话被重复授权请求
+ * 顶掉；超过宽限仍零帧则按僵尸会话处理（与 [NO_FRAME_EVER_MS] 探针阈值对齐）。
+ */
+const val PROJECTION_UNVERIFIED_GRACE_MS = 10_000L
+/** 系统静默拒绝（确认框根本没弹出、resultCode=0 极速返回）后的自动重试上限 */
+const val SILENT_REJECT_MAX_RETRIES = 2
+/** 静默拒绝两次重试之间的间隔（透明页 30s 自毁与闸门 45s 兜底内可容纳两轮） */
+const val SILENT_REJECT_RETRY_DELAY_MS = 5_000L
+/** 判定"系统静默拒绝"的最大返回耗时：耗时低于此且确认框从未出现，视为 ROM 瞬拒 */
+const val SILENT_REJECT_FAST_MS = 1_500L
+
 // 开机全自动恢复录屏（实验，仅无安全锁屏设备）：BOOT_COMPLETED 后的武装窗口，
 // 以及两次补弹延时（与透明页 30s 自毁、授权闸门 45s 兜底超时对齐）
 const val BOOT_AUTO_PROMPT_WINDOW_MS = 150_000L
@@ -373,12 +386,26 @@ class MainService : Service() {
             get() = _isAudioStart
 
         /**
-         * 服务当前是否已持有有效的 MediaProjection 会话。
-         * 供授权透明页在弹系统确认框前兜底：会话已存活时（残留全屏通知
-         * 误触、重复 startActivity）直接放弃，绝不重弹确认框顶掉正在进行
-         * 的被控采集（重弹会新建会话并把 App 带到前台）。
+         * 服务当前是否已持有"可信任"的 MediaProjection 会话。
+         * 供授权透明页在弹系统确认框前兜底：健康会话（已实际产出帧）或仍在
+         * 启动宽限内的新会话存在时（残留全屏通知误触、重复 startActivity），
+         * 直接放弃，绝不重弹确认框顶掉正在进行的被控采集。
+         *
+         * 关键：onStop 后用缓存 token 静默恢复出的会话在首帧验证前为
+         * unverified 状态（vivo Android16 实测对象非 null 但永不供帧的僵尸），
+         * 本判断对其返回 false，放行重新授权，不再被僵尸对象占坑封死。
          */
-        fun hasActiveProjection(): Boolean = aliveInstance?.mediaProjection != null
+        fun hasActiveProjection(): Boolean = aliveInstance?.hasUsableProjection() ?: false
+
+        /**
+         * 透明授权页识别到"系统静默拒绝"（确认框未展示即 resultCode=0 极速返回）
+         * 后的有限自动重试入口：由存活 Service 实例按节流/熔断安排下一轮引导。
+         * 无服务实例时内部短路，无副作用。
+         */
+        @JvmStatic
+        fun scheduleProjectionReauthRetryExternal() {
+            aliveInstance?.scheduleProjectionReauthRetry()
+        }
 
         /**
          * 透明授权页 [android.app.KeyguardManager.requestDismissKeyguard] 被 ROM
@@ -562,6 +589,44 @@ class MainService : Service() {
     /** ADB shell 自动恢复连续失败次数（熔断：无线调试被 ROM 关闭时不空转） */
     @Volatile
     private var adbRecoverFailures = 0
+
+    // ---- MediaProjection 健康度与代次（僵尸会话识别 + 重新授权放行）----
+    /**
+     * 当前 projection 会话是否已实际产出至少一帧。
+     * false = 刚建立或 onStop 后缓存 token 静默恢复、尚未验证供帧能力（unverified）；
+     * true  = 首帧到达，证实采集链健康。锁屏态 VirtualDisplay 本就不产帧，
+     * 因此 unverified 不等于故障，但 unverified 会话不得阻止重新授权流程。
+     */
+    @Volatile
+    private var projectionHealthy = false
+    /** projection 代次：每次 applyProjection 成功自增，日志据此串联同一会话的 onStop/恢复/首帧 */
+    @Volatile
+    private var projectionGeneration = 0L
+    /** 当前代次建立时刻与首帧到达时刻（首帧延迟统计，区分"僵尸"与"恢复慢"） */
+    @Volatile
+    private var projectionGenEstablishedMs = 0L
+    @Volatile
+    private var projectionGenFirstFrameMs = 0L
+    /** 当前代次来源：consent=用户确认框，mem=内存 token 静默恢复，disk=落盘缓存，none=无会话 */
+    @Volatile
+    private var projectionOrigin = "none"
+    /** 系统静默拒绝后的自动重试计数（用户完成一次有效授权即清零） */
+    @Volatile
+    private var silentRejectRetries = 0
+    /** 已上报过 zombie_projection_suspect 的代次，同一代次只上报一次，防看门狗刷量 */
+    @Volatile
+    private var zombieReportedGeneration = -1L
+    private val silentRejectHandler = Handler(Looper.getMainLooper())
+    private val silentRejectRetryRunnable = object : Runnable {
+        override fun run() {
+            // 健康会话已恢复/在途闸门/熔断/服务关闭都会放弃本轮重试
+            if (serviceDestroyed || projectionRequestInFlight || isProjectionFused()) return
+            if (hasUsableProjection()) return
+            Log.i(logTag, "静默拒绝自动重试：再次发起录屏授权引导（#$silentRejectRetries）")
+            captureDiag("silent reject: 自动重试 #$silentRejectRetries 发起授权引导")
+            requestMediaProjectionWithNotice()
+        }
+    }
 
     // ---- 开机全自动恢复录屏（实验，仅无安全锁屏设备）----
     // 重启后无密码（滑动/无）锁屏设备：BOOT_COMPLETED 武装一个短窗口，窗口内
@@ -1162,6 +1227,8 @@ class MainService : Service() {
         // 注意：这里不清 KEY_SERVICE_WANTED/不取消看门狗——
         // 用户主动关服走 destroy()；若是系统异常销毁，看门狗应把服务拉回来
         serviceDestroyed = true
+        // 移除待执行的静默拒绝重试，防服务销毁后 Handler 仍持有 Runnable 回调本实例
+        silentRejectHandler.removeCallbacks(silentRejectRetryRunnable)
         projectionCallback?.let { cb -> runCatching { mediaProjection?.unregisterCallback(cb) } }
         projectionCallback = null
         mediaProjection = null
@@ -1318,7 +1385,7 @@ class MainService : Service() {
                     } else {
                         com.starcaretech.a.adb.AdbAuthManager.trace(
                             applicationContext, "录屏 ACT_INIT：applyProjection 前")
-                        val projOk = applyProjection(mediaProjectionManager, token)
+                        val projOk = applyProjection(mediaProjectionManager, token, origin = "consent")
                         com.starcaretech.a.adb.AdbAuthManager.trace(
                             applicationContext, "录屏 ACT_INIT：applyProjection=$projOk")
                         if (!projOk) {
@@ -1336,8 +1403,10 @@ class MainService : Service() {
                             // 用户完成了一次有效授权：历史短命失败计数全部清零，
                             // 否则熔断后手动成功一次，下次单次抖动又会立即熔断
                             shortLivedProjectionFailures = 0
-                            // ADB shell 恢复熔断同步解除
+                            // ADB shell 恢复熔断同步解除；静默拒绝自动重试计数一并清零
                             adbRecoverFailures = 0
+                            silentRejectRetries = 0
+                            silentRejectHandler.removeCallbacks(silentRejectRetryRunnable)
                             endProjectionRequest()
                             // checkMediaPermission 内部会撤下恢复通知并同步 Dart 状态
                             checkMediaPermission()
@@ -1402,10 +1471,16 @@ class MainService : Service() {
 
     /**
      * 用授权结果 Intent 建立 MediaProjection 并注册掉线回调。
+     * @param origin 会话来源：consent=用户确认框 / mem=内存 token 静默恢复 / disk=落盘缓存，
+     *   写入诊断时间线并随零帧上报，用于区分"新鲜授权即死"与"静默恢复僵尸"。
      * @return false 表示 token 已失效（SecurityException/IllegalStateException）
      */
     @Synchronized
-    private fun applyProjection(manager: MediaProjectionManager, token: Intent): Boolean {
+    private fun applyProjection(
+        manager: MediaProjectionManager,
+        token: Intent,
+        origin: String = "unknown"
+    ): Boolean {
         // 建立新会话前必须彻底摘掉旧会话：旧会话残留时，新会话建立会顶掉旧会话，
         // 旧 callback 迟到的 onStop 又会把新会话误判为失效（崩溃恢复后无限弹框的根因）。
         // 先 unregister 再 stop，避免主动 stop 触发自己 callback 的 onStop 重入。
@@ -1418,6 +1493,10 @@ class MainService : Service() {
             val mp = manager.getMediaProjection(Activity.RESULT_OK, token)
             if (mp == null) {
                 Log.w(logTag, "getMediaProjection 返回 null")
+                captureDiag(
+                    "mp apply fail origin=$origin reason=null_result " +
+                        "interactive=${powerManager.isInteractive} locked=${keyguardManager?.isKeyguardLocked}"
+                )
                 false
             } else {
                 val cb = object : MediaProjection.Callback() {
@@ -1427,6 +1506,14 @@ class MainService : Service() {
                             Log.i(logTag, "忽略旧 MediaProjection 实例的迟到 onStop")
                             return
                         }
+                        // 关键现场：系统收回时刻的健康状态/存活时长/电源态/帧数，
+                        // 是区分"锁屏正常收回"与"建立即死"的一手证据
+                        captureDiag(
+                            "mp onStop gen=$projectionGeneration origin=$projectionOrigin " +
+                                "lived=${SystemClock.elapsedRealtime() - projectionGenEstablishedMs}ms " +
+                                "healthy=$projectionHealthy interactive=${powerManager.isInteractive} " +
+                                "locked=${keyguardManager?.isKeyguardLocked} totalFrames=$frameTotalCounter"
+                        )
                         Log.w(logTag, "MediaProjection onStop：会话被系统收回")
                         onProjectionInvalid()
                     }
@@ -1435,13 +1522,25 @@ class MainService : Service() {
                 projectionCallback = cb
                 mediaProjection = mp
                 projectionEstablishedMs = SystemClock.elapsedRealtime()
+                // 新代次：未验证供帧能力前 healthy=false，首帧到达才翻转
+                projectionGeneration += 1
+                projectionHealthy = false
+                projectionOrigin = origin
+                projectionGenEstablishedMs = projectionEstablishedMs
+                projectionGenFirstFrameMs = 0L
+                captureDiag(
+                    "mp apply ok gen=$projectionGeneration origin=$origin " +
+                        "interactive=${powerManager.isInteractive} locked=${keyguardManager?.isKeyguardLocked}"
+                )
                 true
             }
         } catch (e: SecurityException) {
             Log.w(logTag, "getMediaProjection SecurityException，授权 token 已失效", e)
+            captureDiag("mp apply fail origin=$origin reason=SecurityException msg=${e.message}")
             false
         } catch (e: IllegalStateException) {
             Log.w(logTag, "getMediaProjection IllegalStateException，授权 token 已失效", e)
+            captureDiag("mp apply fail origin=$origin reason=IllegalStateException msg=${e.message}")
             false
         }
     }
@@ -1459,8 +1558,13 @@ class MainService : Service() {
         // ① 内存态优先：绕开 Binder 无法 marshall 的 ROM 限制与一切 Activity/前台约束
         val memToken = inMemoryProjectionIntent
         if (memToken != null) {
-            if (applyProjection(manager, memToken)) {
+            captureDiag(
+                "mp restore: 尝试内存 token（gen=$projectionGeneration " +
+                    "interactive=${powerManager.isInteractive} locked=${keyguardManager?.isKeyguardLocked}）"
+            )
+            if (applyProjection(manager, memToken, origin = "mem")) {
                 Log.i(logTag, "MediaProjection 已用内存授权静默恢复（无需弹窗）")
+                captureDiag("mp restore: 内存 token 恢复成功 gen=$projectionGeneration（待首帧验证 healthy=false）")
                 adbRecoverFailures = 0
                 _isReady = true
                 disarmBootAutoPrompt("内存授权静默恢复成功")
@@ -1471,15 +1575,21 @@ class MainService : Service() {
             // ROM 拒绝复用（SecurityException/IllegalStateException）：内存 token 作废，
             // 落盘缓存存的是同一 Intent，大概率同样失效，但仍按顺序试一次以兼容历史机型
             Log.w(logTag, "内存授权 Intent 复用失败，清除后尝试落盘缓存")
+            captureDiag("mp restore: 内存 token 复用失败，转落盘缓存 gen=$projectionGeneration")
             inMemoryProjectionIntent = null
         }
         // ② 落盘缓存（老机型同开机周期内 marshall 可恢复的路径）
-        val token = MediaProjectionTokenStore.load(this) ?: return false
-        if (!applyProjection(manager, token)) {
+        val token = MediaProjectionTokenStore.load(this) ?: run {
+            captureDiag("mp restore: 无任何缓存 token，必须走系统确认框")
+            return false
+        }
+        if (!applyProjection(manager, token, origin = "disk")) {
+            captureDiag("mp restore: 落盘 token 同样失效，清除后走系统确认框")
             MediaProjectionTokenStore.clear(this)
             return false
         }
         Log.i(logTag, "MediaProjection 已用缓存授权静默恢复")
+        captureDiag("mp restore: 落盘 token 恢复成功 gen=$projectionGeneration（待首帧验证 healthy=false）")
         adbRecoverFailures = 0
         _isReady = true
         disarmBootAutoPrompt("缓存授权静默恢复成功")
@@ -1621,8 +1731,14 @@ class MainService : Service() {
         }
         projectionCallback = null
         mediaProjection = null
+        // 会话已失效：健康位同步复位，避免残留 true 让后续门控误判
+        projectionHealthy = false
         _isReady = false
         checkMediaPermission()
+        captureDiag(
+            "projection invalid gen=$projectionGeneration origin=$projectionOrigin " +
+                "fromStall=$fromStall lived=${livedMs}ms totalFrames=$frameTotalCounter"
+        )
 
         val fused = if (livedMs < PROJECTION_STABLE_LIFETIME_MS) {
             recordProjectionFailure()
@@ -1700,8 +1816,26 @@ class MainService : Service() {
             Log.w(logTag, "录屏会话连续短命失效，已熔断自动弹窗，仅保留通知供手动重试")
             return "fused_notice"
         }
-        if (_isReady || mediaProjection != null) {
+        // 仅健康会话（已供帧或启动宽限内）才算 already_ready；
+        // 宽限外仍不供帧的 unverified 僵尸必须放行重新授权引导
+        if (_isReady && hasUsableProjection()) {
             return "already_ready"
+        }
+        // 僵尸会话实锤：对象非 null 但宽限外始终未供帧。此前 hasActiveProjection()
+        // 只判对象非 null，把重授权路径彻底封死（vivo Android16 死因链第 3 环）。
+        // 同代次只上报一次，后续放行逻辑照走，不改变既有引导结局。
+        if (mediaProjection != null && zombieReportedGeneration != projectionGeneration) {
+            val zombieAge = SystemClock.elapsedRealtime() - projectionGenEstablishedMs
+            if (zombieAge > PROJECTION_UNVERIFIED_GRACE_MS) {
+                zombieReportedGeneration = projectionGeneration
+                captureDiag(
+                    "mp zombie suspect gen=$projectionGeneration origin=$projectionOrigin " +
+                        "age=${zombieAge}ms healthy=$projectionHealthy totalFrames=$frameTotalCounter " +
+                        "interactive=${powerManager.isInteractive} locked=${keyguardManager?.isKeyguardLocked}" +
+                        " —— 放行重新授权"
+                )
+                reportCaptureStall("zombie_projection_suspect")
+            }
         }
         val keyguardManager =
             getSystemService(Context.KEYGUARD_SERVICE) as? android.app.KeyguardManager
@@ -1796,6 +1930,47 @@ class MainService : Service() {
         shortLivedProjectionFailures > PROJECTION_FUSE_MAX_FAILURES &&
             SystemClock.elapsedRealtime() - projectionFailWindowStartMs <= PROJECTION_FUSE_WINDOW_MS
 
+    /**
+     * 当前 projection 会话是否"可信任"：对象存在且满足以下任一条件——
+     * 1. 已实际产出首帧（[projectionHealthy]=true）；
+     * 2. 建立尚在 [PROJECTION_UNVERIFIED_GRACE_MS] 启动宽限内（首批帧正常 1~2s 到达）。
+     * 宽限外仍未供帧的 unverified 会话视为僵尸，返回 false 以放行重新授权。
+     */
+    private fun hasUsableProjection(): Boolean {
+        if (mediaProjection == null) return false
+        if (projectionHealthy) return true
+        val age = SystemClock.elapsedRealtime() - projectionGenEstablishedMs
+        return age in 0..PROJECTION_UNVERIFIED_GRACE_MS
+    }
+
+    /**
+     * 透明页上报"系统静默拒绝"后安排有限自动重试。受 [SILENT_REJECT_MAX_RETRIES]
+     * 上限、在途闸门与既有短命失效熔断保护，杜绝弹窗风暴；用户完成有效授权后
+     * 计数在 ACT_INIT 成功分支清零。
+     */
+    fun scheduleProjectionReauthRetry() {
+        if (serviceDestroyed || hasUsableProjection()) return
+        if (projectionRequestInFlight || isProjectionFused()) {
+            captureDiag("silent reject: 闸门在途或已熔断，跳过自动重试安排")
+            return
+        }
+        if (silentRejectRetries >= SILENT_REJECT_MAX_RETRIES) {
+            captureDiag(
+                "silent reject: 已达自动重试上限 $SILENT_REJECT_MAX_RETRIES，" +
+                    "保留恢复通知等待人工（gen=$projectionGeneration origin=$projectionOrigin）"
+            )
+            reportCaptureStall("reauth_silent_reject_fused")
+            return
+        }
+        silentRejectRetries += 1
+        captureDiag(
+            "silent reject: ${SILENT_REJECT_RETRY_DELAY_MS}ms 后自动重试" +
+                "（#$silentRejectRetries/$SILENT_REJECT_MAX_RETRIES gen=$projectionGeneration）"
+        )
+        silentRejectHandler.removeCallbacks(silentRejectRetryRunnable)
+        silentRejectHandler.postDelayed(silentRejectRetryRunnable, SILENT_REJECT_RETRY_DELAY_MS)
+    }
+
     private fun requestMediaProjectionWithNotice() = promptProjectionRecovery(fused = false)
 
     /**
@@ -1812,13 +1987,41 @@ class MainService : Service() {
      * 带 30s 节流与连续失败熔断（无线调试被 ROM 夜间关闭时不空转耗电）。
      */
     private fun tryAdbShellAutoRecovery() {
-        if (serviceDestroyed || _isReady || mediaProjection != null) return
-        if (projectionRequestInFlight) return
+        // 每个静默门控都留痕：线上日志要能回答"自动链为什么没跑"
+        if (serviceDestroyed) {
+            captureDiag("adb recover: 跳过，serviceDestroyed")
+            return
+        }
+        // 健康会话（含启动宽限内的新会话）不需要自动链；unverified 僵尸必须放行，
+        // 否则僵尸对象占坑时 ADB 链永远进不来（vivo Android16 实测死因之一）
+        if (hasUsableProjection()) {
+            captureDiag(
+                "adb recover: 跳过，存在可信会话 ready=$_isReady healthy=$projectionHealthy " +
+                    "gen=$projectionGeneration"
+            )
+            return
+        }
+        if (projectionRequestInFlight) {
+            captureDiag("adb recover: 跳过，授权请求在途")
+            return
+        }
         // 安全锁屏必须有人输入凭据，shell 同样无法绕过，不做无意义尝试
-        if (isDeviceSecureLocked()) return
-        if (!com.starcaretech.a.adb.AdbAuthManager.isPaired(this)) return
+        if (isDeviceSecureLocked()) {
+            captureDiag("adb recover: 跳过，设备存在安全锁屏（PIN/图案/密码）")
+            return
+        }
+        if (!com.starcaretech.a.adb.AdbAuthManager.isPaired(this)) {
+            captureDiag("adb recover: 跳过，无线 ADB 未配对")
+            return
+        }
         val now = SystemClock.elapsedRealtime()
-        if (now - lastAdbRecoverMs < ADB_RECOVER_THROTTLE_MS) return
+        if (now - lastAdbRecoverMs < ADB_RECOVER_THROTTLE_MS) {
+            captureDiag(
+                "adb recover: 节流跳过，距上次 ${now - lastAdbRecoverMs}ms " +
+                    "< ${ADB_RECOVER_THROTTLE_MS}ms"
+            )
+            return
+        }
         if (adbRecoverFailures >= ADB_RECOVER_MAX_FAILURES &&
             now - lastAdbRecoverMs < ADB_RECOVER_PROBE_MS
         ) {
@@ -1826,25 +2029,36 @@ class MainService : Service() {
                 logTag,
                 "ADB shell 自动恢复熔断中（连续失败 $adbRecoverFailures 次），等待下次探活窗口"
             )
+            captureDiag("adb recover: 熔断探活窗口内跳过 failures=$adbRecoverFailures")
             return
         }
+        captureDiag(
+            "adb recover: 发起自动恢复 gen=$projectionGeneration origin=$projectionOrigin " +
+                "interactive=${powerManager.isInteractive} locked=${keyguardManager?.isKeyguardLocked}"
+        )
         lastAdbRecoverMs = now
         adbRecoverExecutor.execute {
             val pkg = packageName
-            // 单条复合脚本一次连接跑完，避免每个动作都付一次 mDNS 发现+TLS 往返
+            // 单条复合脚本一次连接跑完，避免每个动作都付一次 mDNS 发现+TLS 往返。
+            // 每步输出 STAGE 标记与 keyguard 状态：回收日志可定位卡在亮屏/解散/拉页哪一步
             val script = buildString {
                 appendLine("input keyevent KEYCODE_WAKEUP 2>/dev/null")
+                appendLine("echo STAGE_wakeup_rc=\$?")
                 appendLine("sleep 1")
                 // 优先系统解散接口；被 ROM 拒绝（vivo 实测 requestDismissKeyguard 同路径）
                 // 时，下面的上滑手势兜底
                 appendLine("wm dismiss-keyguard 2>/dev/null")
+                appendLine("echo STAGE_dismiss_rc=\$?")
+                // 解散后回读锁屏真实状态（不同 ROM 字段名不同，grep 不到也不影响后续步骤）
+                appendLine("dumpsys window 2>/dev/null | grep -E 'mShowingLockscreen|isStatusBarKeyguard|mDreamingLockscreen|keyguardShowing' | head -4")
                 appendLine("size=\$(wm size 2>/dev/null | grep -oE '[0-9]+x[0-9]+' | tail -1)")
                 appendLine("w=\${size%x*}; h=\${size#*x}")
                 appendLine("if [ -n \"\$w\" ] && [ -n \"\$h\" ]; then input swipe \$((w/2)) \$((h*4/5)) \$((w/2)) \$((h/5)) 300 2>/dev/null; fi")
+                appendLine("echo STAGE_swipe_rc=\$?")
                 appendLine("sleep 1")
                 // shell uid 2000 豁免 BAL；FLAG_ACTIVITY_NEW_TASK(0x10000000)
                 // 与 Service 侧 startActivity 的 flags 对齐；带自毁标记防永久挂起
-                appendLine("am start -n $pkg/.PermissionRequestTransparentActivity -a $ACT_REQUEST_MEDIA_PROJECTION --ez $EXT_BOOT_AUTO_CONSENT true -f 0x10000000 2>&1")
+                appendLine("am start -n $pkg/.PermissionRequestTransparentActivity -a $ACT_REQUEST_MEDIA_PROJECTION --ez $EXT_BOOT_AUTO_CONSENT true --es $EXT_RECOVERY_ENTRY shell -f 0x10000000 2>&1")
                 appendLine("echo RC_AM=\$?")
             }
             try {
@@ -1852,10 +2066,10 @@ class MainService : Service() {
                     .executeShellScript(applicationContext, script)
                 if (result.connected) {
                     adbRecoverFailures = 0
-                    Log.i(logTag, "ADB shell 自动恢复脚本已执行，输出：${result.output.take(300)}")
+                    Log.i(logTag, "ADB shell 自动恢复脚本已执行，输出：${result.output.take(500)}")
                     com.starcaretech.a.adb.AdbAuthManager.trace(
                         applicationContext,
-                        "adb shell 自动恢复：已亮屏/解散锁屏/拉起授权页 output=${result.output.take(200)}"
+                        "adb shell 自动恢复：已亮屏/解散锁屏/拉起授权页 output=${result.output.take(500)}"
                     )
                 } else {
                     adbRecoverFailures += 1
@@ -1871,6 +2085,7 @@ class MainService : Service() {
             } catch (e: Exception) {
                 adbRecoverFailures += 1
                 Log.w(logTag, "ADB shell 自动恢复异常（第 $adbRecoverFailures 次）", e)
+                captureDiag("adb recover: 执行异常 #$adbRecoverFailures ${e.javaClass.simpleName}: ${e.message}")
             }
         }
     }
@@ -1942,6 +2157,14 @@ class MainService : Service() {
      */
     private fun postProjectionRecoveryNotification(fullScreenTarget: Intent, fused: Boolean = false) {
         try {
+            // 发通知瞬间的完整现场：FSI 实际授权值决定系统会不会自动展开透明页，
+            // 是排查"通知发了但锁屏上没反应"的关键证据（同 id notify 自带去重）
+            val fsiAllowed = EnvCheckManager.canUseFullScreenIntent(this)
+            captureDiag(
+                "recovery notice: 发通知 fused=$fused fsi=$fsiAllowed " +
+                    "healthy=$projectionHealthy gen=$projectionGeneration origin=$projectionOrigin " +
+                    "interactive=${powerManager.isInteractive} locked=${keyguardManager?.isKeyguardLocked}"
+            )
             val pendingIntent = PendingIntent.getActivity(
                 this, 0, fullScreenTarget,
                 FLAG_UPDATE_CURRENT or FLAG_IMMUTABLE
@@ -1970,8 +2193,10 @@ class MainService : Service() {
                 .setWhen(System.currentTimeMillis())
                 .build()
             notificationManager.notify(RECOVERY_NOTIFY_ID, notification)
+            captureDiag("recovery notice: notify 完成 id=$RECOVERY_NOTIFY_ID fsi=$fsiAllowed")
         } catch (e: Exception) {
             Log.w(logTag, "发送授权恢复通知失败", e)
+            captureDiag("recovery notice: notify 异常 ${e.javaClass.simpleName} msg=${e.message}")
         }
     }
 
@@ -1996,6 +2221,20 @@ class MainService : Service() {
                                 if (image == null || !isStart) return@setOnImageAvailableListener
                                 val frameNow = SystemClock.elapsedRealtime()
                                 frameTotalCounter++
+                                // 新代次首帧：证实采集链真正供帧，翻转健康位并记录首帧延迟。
+                                // 锁屏态 VirtualDisplay 本就不产帧，首帧可能解锁后才到，
+                                // delay 时长是区分"僵尸恢复"与"恢复慢"的一手证据；每代次只打一次。
+                                if (!projectionHealthy && mediaProjection != null) {
+                                    projectionHealthy = true
+                                    projectionGenFirstFrameMs = frameNow
+                                    captureDiag(
+                                        "mp first frame gen=$projectionGeneration " +
+                                            "delay=${frameNow - projectionGenEstablishedMs}ms " +
+                                            "origin=$projectionOrigin totalFrames=$frameTotalCounter " +
+                                            "interactive=${powerManager.isInteractive} " +
+                                            "locked=${keyguardManager?.isKeyguardLocked}"
+                                    )
+                                }
                                 // 帧流存活证据：看门狗据此解除"亮屏后等帧"状态
                                 if (awaitingFramesSinceMs != 0L) {
                                     val waitedMs = frameNow - awaitingFramesSinceMs
@@ -2201,6 +2440,8 @@ class MainService : Service() {
         markServiceAlive(false)
         // 先注销回调并置位销毁标记，防止系统随后回调 onStop 又弹出授权请求
         serviceDestroyed = true
+        // 移除待执行的静默拒绝重试，防 destroy 后 Runnable 残留回调已释放实例
+        silentRejectHandler.removeCallbacks(silentRejectRetryRunnable)
         disarmBootAutoPrompt("服务销毁")
         _isReady = false
         _isAudioStart = false

@@ -43,6 +43,9 @@ const val EXT_INIT_FROM_BOOT = "EXT_INIT_FROM_BOOT"
 const val EXT_BOOT_AUTO_CONSENT = "EXT_BOOT_AUTO_CONSENT"
 const val EXT_MEDIA_PROJECTION_RES_INTENT = "MEDIA_PROJECTION_RES_INTENT"
 const val EXT_LOGIN_REQ_NOTIFY = "LOGIN_REQ_NOTIFY"
+// 录屏授权透明页的拉起来源（notice=通知点击/FSI 展开，fg_auto=前台自动，
+// boot_auto=开机武装，shell=ADB shell am start）：诊断时用于区分自动链与人工入口
+const val EXT_RECOVERY_ENTRY = "EXT_RECOVERY_ENTRY"
 
 // Activity requestCode
 const val REQ_INVOKE_PERMISSION_ACTIVITY_MEDIA_PROJECTION = 101

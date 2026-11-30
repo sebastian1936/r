@@ -103,6 +103,19 @@ class InputService : AccessibilityService() {
         private const val CONSENT_TTL_MS = 20_000L
         private const val CONSENT_MAX_CLICKS = 4
 
+        /**
+         * 本轮闸门期间是否真的"见到"过系统录屏确认框窗口（扫描时包名命中白名单）。
+         * 透明授权页据此区分两种 resultCode=0：true=框弹过（用户取消或按钮没识别到），
+         * false=系统根本没弹框的静默拒绝（vivo Android16 实测 177ms 极速返回）。
+         * beginConsentWait 武装时复位，scanAndClickProjectionDialog 命中 pkgOk 置 true。
+         */
+        @Volatile
+        private var dialogEverSeen = false
+
+        /** 供透明授权页查询：本轮闸门是否见过系统确认框窗口 */
+        @JvmStatic
+        fun wasProjectionDialogEverSeen(): Boolean = dialogEverSeen
+
         /** 透明授权页发起系统录屏确认前调用 */
         @JvmStatic
         fun beginConsentWait() {
@@ -118,6 +131,8 @@ class InputService : AccessibilityService() {
             // 交回用户手动选择，不会误点"单个应用"。
             consentPending = true
             consentSince = System.currentTimeMillis()
+            // 新一轮授权：复位"见过确认框"标志，保证本轮判定不受上一轮残留污染
+            dialogEverSeen = false
             val c = ctx
             if (c == null) {
                 // 无服务实例时拿不到 Context 写 diag，仅落 logcat；
@@ -832,11 +847,48 @@ class InputService : AccessibilityService() {
         if (consentSince == 0L || consentEndTraced) return
         consentEndTraced = true
         val elapsed = System.currentTimeMillis() - consentSince
+        // 结束瞬间的窗口现场快照：dialogEverSeen=false 且顶层仍不是系统弹窗，
+        // 即为"系统静默拒弹"的实锤；控件摘要用于事后判读 ROM 把弹窗改成了什么样
+        val snapshot = buildConsentWindowSnapshot()
         consentTrace(
             "闸门结束 reason=$reason elapsed=${elapsed}ms " +
-                "扫描=$consentScanCount 次 点击=$consentClicks 次"
+                "扫描=$consentScanCount 次 点击=$consentClicks 次 " +
+                "dialogEverSeen=$dialogEverSeen$snapshot"
         )
         consentSince = 0L
+    }
+
+    /** 闸门结束瞬间的顶层窗口快照：包名 + 最多 12 个可见控件（id/文案/可点击标记） */
+    private fun buildConsentWindowSnapshot(): String {
+        return runCatching {
+            val root = rootInActiveWindow
+                ?: return@runCatching " 顶层窗口=null（无障碍取不到活动窗口）"
+            val pkg = root.packageName?.toString() ?: "null"
+            val items = mutableListOf<String>()
+            collectConsentNodeSummary(root, items, 0)
+            " 顶层pkg=$pkg 控件=[${items.joinToString(" | ")}]"
+        }.getOrElse { " 窗口快照异常 ${it.javaClass.simpleName}: ${it.message}" }
+    }
+
+    /** 递归收集控件摘要，深度与数量双封顶，单条文案截断防刷爆诊断缓冲 */
+    private fun collectConsentNodeSummary(
+        node: AccessibilityNodeInfo?,
+        out: MutableList<String>,
+        depth: Int
+    ) {
+        node ?: return
+        if (out.size >= 12 || depth > 8) return
+        val label = nodeLabel(node)
+        val id = node.viewIdResourceName
+        if (label.isNotEmpty() || !id.isNullOrEmpty()) {
+            val clickMark = if (node.isClickable) "*" else ""
+            val shortLabel = if (label.length > 30) label.take(30) + "…" else label
+            out.add("$clickMark${id ?: ""}${if (shortLabel.isNotEmpty()) ":\"$shortLabel\"" else ""}")
+        }
+        for (i in 0 until node.childCount) {
+            collectConsentNodeSummary(node.getChild(i), out, depth + 1)
+            if (out.size >= 12) break
+        }
     }
 
     // 系统录屏确认框可能出现的窗口：AOSP 在 framework（包名 "android"），
@@ -955,6 +1007,11 @@ class InputService : AccessibilityService() {
             return
         }
         val pkgOk = projectionDialogPkgs.contains(pkg) || pkg.endsWith(".systemui")
+        if (pkgOk && !dialogEverSeen) {
+            // 关键翻转：确认框窗口真实出现过。透明页拿它区分"用户取消"与"系统静默拒弹"
+            dialogEverSeen = true
+            consentTrace("扫描#$consentScanCount 首次见到系统确认框窗口 pkg=$pkg")
+        }
         if (!pkgOk) {
             // 静默路径 3（首要嫌疑）：弹窗宿主不在 AOSP 白名单，
             // 如 HyperOS/MIUI 把确认框放进 com.miui.securitycenter 等自有组件。
