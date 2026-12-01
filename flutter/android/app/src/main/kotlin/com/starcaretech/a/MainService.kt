@@ -373,6 +373,14 @@ class MainService : Service() {
         private const val ADB_RECOVER_MAX_FAILURES = 3
         /** 熔断后的探活间隔：给无线调试被重新打开留恢复窗口 */
         private const val ADB_RECOVER_PROBE_MS = 10 * 60_000L
+        /**
+         * restore 刚完成时跳过 shell 链的竞争窗口：
+         * onProjectionInvalid 提交 ADB shell 异步脚本（需 ~3s 跑完 am start），
+         * 亮屏广播几乎同时触发 restore → startCapture，shell 链晚到会被
+         * PermissionRequestTransparentActivity.hasActiveProjection() 挡掉
+         * （但 restore 出来的会话可能是僵尸）。窗口内让看门狗先判断再走 ADB。
+         */
+        private const val RESTORE_RACE_WINDOW_MS = 5_000L
 
         /** 连入自愈两次尝试的最小间隔，防弱网重连/多个主控连入时重复扫描 */
         private const val INPUT_HEAL_THROTTLE_MS = 60_000L
@@ -589,6 +597,12 @@ class MainService : Service() {
     /** ADB shell 自动恢复连续失败次数（熔断：无线调试被 ROM 关闭时不空转） */
     @Volatile
     private var adbRecoverFailures = 0
+    /** 上次内存/落盘 token 静默恢复成功时刻（用于 tryAdbShellAutoRecovery 竞争窗口门控） */
+    @Volatile
+    private var lastRestoreOkMs = 0L
+    /** 本次进程内已完成的内存 token 静默恢复总次数（诊断用：识别 vivo 等 ROM 的恢复硬上限） */
+    @Volatile
+    private var memoryRestoreTotalCount = 0
 
     // ---- MediaProjection 健康度与代次（僵尸会话识别 + 重新授权放行）----
     /**
@@ -1464,7 +1478,8 @@ class MainService : Service() {
      */
     override fun onTaskRemoved(rootIntent: Intent?) {
         Log.i(logTag, "最近任务被划掉：用户主动退出，停止被控服务（保留无障碍绑定）")
-        runCatching { FFI.stopService() }
+        // 注意：destroy() 内部已调 FFI.stopService()，这里不再重复
+        // 避免 4ms 内两次 stopService 把 Rust 信令引擎干死的致命故障
         destroy()
         super.onTaskRemoved(rootIntent)
     }
@@ -1564,7 +1579,12 @@ class MainService : Service() {
             )
             if (applyProjection(manager, memToken, origin = "mem")) {
                 Log.i(logTag, "MediaProjection 已用内存授权静默恢复（无需弹窗）")
-                captureDiag("mp restore: 内存 token 恢复成功 gen=$projectionGeneration（待首帧验证 healthy=false）")
+                memoryRestoreTotalCount++
+                lastRestoreOkMs = SystemClock.elapsedRealtime()
+                captureDiag(
+                    "mp restore: 内存 token 恢复成功 gen=$projectionGeneration " +
+                        "totalRestore=$memoryRestoreTotalCount（待首帧验证 healthy=false）"
+                )
                 adbRecoverFailures = 0
                 _isReady = true
                 disarmBootAutoPrompt("内存授权静默恢复成功")
@@ -1589,6 +1609,7 @@ class MainService : Service() {
             return false
         }
         Log.i(logTag, "MediaProjection 已用缓存授权静默恢复")
+        lastRestoreOkMs = SystemClock.elapsedRealtime()
         captureDiag("mp restore: 落盘 token 恢复成功 gen=$projectionGeneration（待首帧验证 healthy=false）")
         adbRecoverFailures = 0
         _isReady = true
@@ -1935,12 +1956,28 @@ class MainService : Service() {
      * 1. 已实际产出首帧（[projectionHealthy]=true）；
      * 2. 建立尚在 [PROJECTION_UNVERIFIED_GRACE_MS] 启动宽限内（首批帧正常 1~2s 到达）。
      * 宽限外仍未供帧的 unverified 会话视为僵尸，返回 false 以放行重新授权。
+     *
+     * 额外门控：若 isStart=true 且 captureStartedMs 已走过宽限仍零帧，即使会话建立时间短
+     * 也视为僵尸（区分"刚建立还没 startCapture"与"startCapture 后真不供帧"）。
      */
     private fun hasUsableProjection(): Boolean {
         if (mediaProjection == null) return false
         if (projectionHealthy) return true
-        val age = SystemClock.elapsedRealtime() - projectionGenEstablishedMs
-        return age in 0..PROJECTION_UNVERIFIED_GRACE_MS
+        val now = SystemClock.elapsedRealtime()
+        val age = now - projectionGenEstablishedMs
+        if (age > PROJECTION_UNVERIFIED_GRACE_MS) return false
+        // 已 startCapture 且宽限内仍零帧：视为僵尸（看门狗接手前的主动放行）
+        if (captureStartedMs != 0L) {
+            val sinceCapture = now - captureStartedMs
+            if (sinceCapture > PROJECTION_UNVERIFIED_GRACE_MS) {
+                captureDiag(
+                    "hasUsableProjection: 僵尸判定 gen=$projectionGeneration " +
+                        "age=${age}ms sinceCapture=${sinceCapture}ms 宽限=${PROJECTION_UNVERIFIED_GRACE_MS}ms"
+                )
+                return false
+            }
+        }
+        return true
     }
 
     /**
@@ -2001,6 +2038,20 @@ class MainService : Service() {
             )
             return
         }
+        // 竞争窗口门控：系统锁屏收回后，promptProjectionRecovery 提交 shell 脚本（需 ~3s 跑完），
+        // 亮屏广播几乎同时触发 tryRestoreMediaProjection → restore 成功。若 shell 链在 restore
+        // 之后才跑完 am start，PermissionRequestTransparentActivity 会被 hasActiveProjection
+        // 挡掉——但 restore 出来的会话可能是僵尸（vivo Android16 gen=3 案例）。
+        // 解决：restore 刚完成时跳过 shell 链，等看门狗（~26s 自愈链）判定僵尸后再走 adb。
+        val now = SystemClock.elapsedRealtime()
+        val restoreGap = if (lastRestoreOkMs > 0L) now - lastRestoreOkMs else Long.MAX_VALUE
+        if (restoreGap in 0 until RESTORE_RACE_WINDOW_MS) {
+            captureDiag(
+                "adb recover: 竞争窗口跳过，restore 刚完成 ${restoreGap}ms < ${RESTORE_RACE_WINDOW_MS}ms " +
+                    "gen=$projectionGeneration totalRestore=$memoryRestoreTotalCount"
+            )
+            return
+        }
         if (projectionRequestInFlight) {
             captureDiag("adb recover: 跳过，授权请求在途")
             return
@@ -2014,7 +2065,6 @@ class MainService : Service() {
             captureDiag("adb recover: 跳过，无线 ADB 未配对")
             return
         }
-        val now = SystemClock.elapsedRealtime()
         if (now - lastAdbRecoverMs < ADB_RECOVER_THROTTLE_MS) {
             captureDiag(
                 "adb recover: 节流跳过，距上次 ${now - lastAdbRecoverMs}ms " +
@@ -2434,7 +2484,13 @@ class MainService : Service() {
     }
 
     fun destroy() {
-        Log.d(logTag, "destroy service")
+        // 调用栈诊断：Rust 端两次 FFI.stopService 的来源追踪
+        val stack = Thread.currentThread().stackTrace
+            .filter { it.className.contains("starcaretech") || it.className.contains("rustdesk") }
+            .take(6)
+            .joinToString(" → ") { "${it.fileName}:${it.lineNumber}#${it.methodName}" }
+        Log.d(logTag, "destroy service from: $stack")
+        captureDiag("destroy() called gen=$projectionGeneration from_stack=$stack")
         // 用户主动关服：清除在线意愿并取消进程外看门狗，避免被 Job/无障碍重新拉起
         WatchdogScheduler.setServiceWanted(applicationContext, false)
         markServiceAlive(false)
