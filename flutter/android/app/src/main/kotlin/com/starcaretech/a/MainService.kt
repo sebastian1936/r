@@ -382,6 +382,13 @@ class MainService : Service() {
          */
         private const val RESTORE_RACE_WINDOW_MS = 5_000L
 
+        /**
+         * onTaskRemoved 副作用判定窗口：透明授权页 onCreate 后该时长内收到的
+         * onTaskRemoved，结合锁屏态视为 ROM 清理透明页独立 task 的副作用
+         * （覆盖透明页 45s 授权闸门内被秒毁的全部已知场景）。
+         */
+        private const val TASK_REMOVED_TRANSPARENT_GRACE_MS = 45_000L
+
         /** 连入自愈两次尝试的最小间隔，防弱网重连/多个主控连入时重复扫描 */
         private const val INPUT_HEAL_THROTTLE_MS = 60_000L
         @Volatile
@@ -505,6 +512,21 @@ class MainService : Service() {
         fun endProjectionRequest() = synchronized(projectionGateLock) {
             projectionGateHandler.removeCallbacks(projectionGateTimeout)
             projectionRequestInFlight = false
+        }
+
+        /**
+         * 最近一次录屏透明授权页 onCreate 的 elapsedRealtime 时刻（0=本进程从未拉起）。
+         * onTaskRemoved 真伪判据之一：透明页以独立 task（taskAffinity=""）运行，
+         * 锁屏上被系统秒毁后，vivo 等 ROM 会把该 task 清理的 onTaskRemoved 投给
+         * MainService，需与"用户划掉主任务"区分。
+         */
+        @Volatile
+        private var lastTransparentActivityElapsedMs = 0L
+
+        /** 透明授权页 onCreate 时打点，供 onTaskRemoved 副作用判定使用 */
+        @JvmStatic
+        fun noteTransparentActivityCreate() {
+            lastTransparentActivityElapsedMs = SystemClock.elapsedRealtime()
         }
 
         // ---- 保持屏幕开启（由 Dart 设置项驱动，无需 Activity/悬浮窗，后台也生效）----
@@ -1475,13 +1497,91 @@ class MainService : Service() {
      *   已停、wanted=false，无障碍空转没有任何被控能力。
      * 注意区分：系统在后台因内存杀进程不会回调本方法，那条路径看门狗照常兜底。
      * 个别国产 ROM 上滑划任务直接杀进程、不保证回调，属尽力而为。
+     *
+     * 重要：本回调可能是 ROM 副作用而非用户操作。录屏透明授权页以独立 task
+     * （taskAffinity=""）运行，锁屏上被系统秒毁（vivo Android16 实测 116ms）
+     * 后，ROM 清理该 task 时会把 onTaskRemoved 投给同进程的 MainService，
+     * 无条件 destroy 会造成"锁屏即掉线"。先经 [classifyTaskRemovedSideEffect]
+     * 判定，确认是用户划掉主任务才销毁。
      */
     override fun onTaskRemoved(rootIntent: Intent?) {
+        val ignoreReason = classifyTaskRemovedSideEffect()
+        if (ignoreReason != null) {
+            Log.i(logTag, "onTaskRemoved 判定为系统 task 清理副作用，忽略（不 destroy 服务）：$ignoreReason")
+            captureDiag("onTaskRemoved ignored: $ignoreReason")
+            super.onTaskRemoved(rootIntent)
+            return
+        }
         Log.i(logTag, "最近任务被划掉：用户主动退出，停止被控服务（保留无障碍绑定）")
+        captureDiag("onTaskRemoved confirmed: user swipe, destroy service")
         // 注意：destroy() 内部已调 FFI.stopService()，这里不再重复
         // 避免 4ms 内两次 stopService 把 Rust 信令引擎干死的致命故障
         destroy()
         super.onTaskRemoved(rootIntent)
+    }
+
+    /**
+     * onTaskRemoved 真伪判定：过滤 ROM 对透明授权页独立 task 的清理副作用。
+     *
+     * 实测事故链（vivo PA2573 Android16）：锁屏收回 MediaProjection → FSI 全屏
+     * 通知在锁屏上自动展开透明页 → 透明页百毫秒级被系统销毁 → ROM 清独立 task
+     * 连带向 MainService 投递 onTaskRemoved → 旧逻辑 destroy 整机掉线，全程
+     * keyguardLocked=true，用户根本没有操作最近任务。
+     *
+     * 满足任一判据即返回原因串（副作用，忽略）；返回 null 才按真用户划任务处理：
+     * 1. 主 task 存活：getAppTasks() 仍能查到根 Activity 为 MainActivity 的 task，
+     *    说明被移除的只是透明页独立 task，主任务并未被划掉（API23+ 可用）；
+     * 2. 锁屏中 + 透明页近期活动：keyguardLocked 且 [TASK_REMOVED_TRANSPARENT_GRACE_MS]
+     *    内有透明页 onCreate——开机自启等主 task 本就不存在场景的兜底判据。
+     */
+    private fun classifyTaskRemovedSideEffect(): String? {
+        val now = SystemClock.elapsedRealtime()
+        val locked = keyguardManager?.isKeyguardLocked == true
+        val sinceTransparent = if (lastTransparentActivityElapsedMs != 0L) {
+            now - lastTransparentActivityElapsedMs
+        } else {
+            -1L
+        }
+        val recentTransparent = sinceTransparent in 0..TASK_REMOVED_TRANSPARENT_GRACE_MS
+
+        // 判据1：主 task（MainActivity）是否仍在任务列表。getAppTasks 需 API23，
+        // 低版本取不到时按 false 处理，退化为判据2 + 原有销毁行为。
+        var mainTaskAlive = false
+        val taskSummary = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            runCatching {
+                val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+                val tasks = am.appTasks
+                val bases = tasks.mapNotNull {
+                    it.taskInfo?.baseIntent?.component?.className
+                }
+                mainTaskAlive = bases.any { it == MainActivity::class.java.name }
+                "appTasks=${tasks.size} bases=$bases"
+            }.getOrElse {
+                "appTasks读取异常:${it.javaClass.simpleName}"
+            }
+        } else {
+            "appTasks不可用(sdk=${Build.VERSION.SDK_INT})"
+        }
+
+        Log.i(
+            logTag,
+            "onTaskRemoved 判据快照：$taskSummary mainTaskAlive=$mainTaskAlive " +
+                "locked=$locked fg=${MainApplication.isAppForeground} " +
+                "sinceTransparent=${sinceTransparent}ms gateInFlight=$projectionRequestInFlight"
+        )
+        captureDiag(
+            "onTaskRemoved snapshot: $taskSummary mainTaskAlive=$mainTaskAlive " +
+                "locked=$locked fg=${MainApplication.isAppForeground} " +
+                "sinceTransparent=${sinceTransparent}ms gateInFlight=$projectionRequestInFlight"
+        )
+
+        return when {
+            mainTaskAlive ->
+                "主 task 仍存活（$taskSummary），被移除的是透明页独立 task"
+            locked && recentTransparent ->
+                "锁屏中且透明页 ${sinceTransparent}ms 前刚活动，判定为 FSI/task 清理副作用"
+            else -> null
+        }
     }
 
     /**
@@ -2484,7 +2584,16 @@ class MainService : Service() {
     }
 
     fun destroy() {
-        // 调用栈诊断：Rust 端两次 FFI.stopService 的来源追踪
+        // 幂等守卫：onTaskRemoved / MainActivity stop_service / 系统销毁迟到回调
+        // 可能并发或重复进入。旧实现无早退，第二次调用会再发一次 FFI.stopService()
+        // （历史事故：3.6ms 内双发把 Rust 信令引擎干死，永久离线）。
+        // onStartCommand 收到启动类 action 时会复位此标记，重新启用服务不受影响。
+        if (serviceDestroyed) {
+            Log.i(logTag, "destroy() 重复调用已忽略：首次 destroy 已完成停服（serviceDestroyed=true）")
+            captureDiag("destroy() skipped: already destroyed gen=$projectionGeneration")
+            return
+        }
+        // 调用栈诊断：Rust 侧两次 FFI.stopService 的来源追踪
         val stack = Thread.currentThread().stackTrace
             .filter { it.className.contains("starcaretech") || it.className.contains("rustdesk") }
             .take(6)
@@ -2504,7 +2613,7 @@ class MainService : Service() {
 
         // 纵深防御：无论从哪个入口调用 destroy，都保证 Rust 信令真正停止
         // （stop-service=Y + 重启 mediator 后不再向 hbbs 注册）。
-        // 幂等，onTaskRemoved 路径重复调用无副作用。
+        // 重复调用已在函数入口被 serviceDestroyed 守卫拦截，此处全程只执行一次。
         runCatching { FFI.stopService() }
 
         stopCapture()

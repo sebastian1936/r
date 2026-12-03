@@ -131,6 +131,9 @@ class PermissionRequestTransparentActivity: Activity() {
             finish()
             return
         }
+        // 最早打点：即使下方因会话已存活/闸门占用提前 finish，也要留下本页
+        // 活动时刻——onTaskRemoved 副作用判定依赖它识别 ROM 的独立 task 清理
+        MainService.noteTransparentActivityCreate()
         // 拉起来源：notice=通知点击/FSI 展开，fg_auto=前台自动，boot_auto=开机武装，shell=ADB 拉起
         recoveryEntry = intent.getStringExtra(EXT_RECOVERY_ENTRY) ?: "unknown"
         // 导出组件（供 ADB shell am start 无人值守拉起）后的来源审计：
