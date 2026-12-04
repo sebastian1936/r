@@ -46,7 +46,7 @@ remote_diag 文件内含两种格式，都要看：
 | `adb recover: 解屏无效` / `adb_dismiss_ineffective` | 解散手段 rc=0 但回读 keyguard 仍 true 的软失败（只诊断不熔断，60s 节流上报） |
 | `STAGE_wakeup/menu/dismiss/swipe1/swipe2_rc`、`STAGE_POST_KEYGUARD` | shell 五手段解散链路各阶段 rc 与最终 keyguard 回读段，解析 `=true` 字段判定真实疗效 |
 | `闸门结束 reason=ttl_timeout` / `未找到可点的确认按钮` | 无障碍自动点击 20s 扫满未点中：紧接着的 `控件=[...]` 行含真实按钮文案，词库缺失时据此补 `InputService.positiveTexts`（HyperOS Android17 按钮为「共享屏幕」） |
-| `检测到两步式选择器` / `选择器展开应用范围下拉` / `选择器点选整屏项` / `选择器点击"下一步"` / `选择器未找到整屏选项且下拉无法展开` | 录屏范围选择器接管链：HyperOS 整屏项折叠在「应用范围」下拉里，需先展开→选整屏→下一步→最终确认；末条出现说明 ROM 文案/结构又变，照控件树补 wholeScreenChoiceTexts 或调整展开目标 |
+| `检测到两步式选择器` / `选择器展开应用范围下拉` / `选择器点选整屏项` / `选择器二次点选整屏项关闭菜单` / `ACTION_DISMISS 结果` / `GLOBAL_ACTION_BACK` / `选择器点击"下一步"` | 录屏范围选择器接管链：HyperOS 整屏项折叠在「应用范围」下拉里，需先展开→选整屏→（菜单残留时二次点击/DISMISS/BACK 关闭）→下一步→最终确认；见 `ACTION_DISMISS 结果=false` 且 BACK 后仍残留说明结构又变，照控件树调整 |
 | `mp apply ok` 后连续多代 `totalFrames=0` 且确认框含「共享一个应用/应用范围/下一步」 | 单应用范围授权实锤：VirtualDisplay 只镜像所选应用，后台即零帧；查选择器处理日志确认是否误带默认单应用范围 |
 | `active_projection_finish`（含 entry=） | 透明页被门控挡回；entry=shell 时走 2s 激进宽限，其他入口走 6s 常规宽限 |
 | `adb recover:` | ADB shell 自动恢复链各阶段 |
@@ -248,6 +248,13 @@ remote_diag 文件内含两种格式，都要看：
   6s 看门狗作废实锤）。新增 consentChooserConfirmed 粘性标志：闸门内一旦确认选择器，
   后续扫描全程不回落常规逻辑，直到选择器痕迹消失（最终确认页）才放行。
 排查时若见 `选择器未找到整屏选项且下拉无法展开`，把闸门结束行控件树发回来补文案/改展开目标。
+
+三次实测（26784cf 包，21:50 日志）再补一刀：**点完整屏项后 HyperOS 弹出菜单不自动关闭**，
+rootInActiveWindow 持续是菜单窗口（控件树只剩「共享整个屏幕/共享一个应用/应用不支持」），
+"下一步"在底层对话框取不到，状态机卡死到 20s TTL（50 次扫描 2 次点击）。修复三级兜底：
+①下一轮再点一次整屏项（首点可能只改选中态）→ ②根节点 ACTION_DISMISS（API22+）→
+③GLOBAL_ACTION_BACK 一次（弹出菜单优先消费返回键，底层对话框保留）；每级间隔 2 轮扫描，
+BACK 全局仅一次。TTL 结束行若仍见菜单三文案，说明三级兜底全灭，需照控件树再改。
 
 ## 6. 修复 + 埋点建议清单
 

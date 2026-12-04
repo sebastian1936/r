@@ -841,6 +841,12 @@ class InputService : AccessibilityService() {
     // 应用范围下拉是否已尝试展开（HyperOS 整屏项折叠在下拉菜单里）
     private var consentDropdownExpanded = false
     private var consentDropdownExpandAtScan = 0
+    // 整屏项二次确认点击：HyperOS 实测首次点击只改选中态、弹出菜单不关闭，
+    // 需要再点一次同一项触发菜单 dismiss
+    private var consentWholeScreenConfirmClicked = false
+    // 残留弹出菜单的 dismiss/返回兜底（间隔 2 轮扫描，BACK 全局只发一次）
+    private var consentPopupDismissAtScan = 0
+    private var consentPopupBackSent = false
     // 关键证据：ROM 实际使用的弹窗宿主包名，每个未知包名每轮只记一次
     private val consentUnknownPkgsTraced = hashSetOf<String>()
 
@@ -995,6 +1001,9 @@ class InputService : AccessibilityService() {
         consentChooserConfirmed = false
         consentDropdownExpanded = false
         consentDropdownExpandAtScan = 0
+        consentWholeScreenConfirmClicked = false
+        consentPopupDismissAtScan = 0
+        consentPopupBackSent = false
         consentUnknownPkgsTraced.clear()
         consentTrace(
             "闸门已武装 sdk=${Build.VERSION.SDK_INT} " +
@@ -1175,9 +1184,39 @@ class InputService : AccessibilityService() {
             return true
         }
 
-        // 阶段 3：仍在选择器页（单应用入口还在）但没找到"下一步"：
-        // 严格挡住，不放行常规确认按钮
-        if (appChoiceNode != null) return true
+        // 阶段 3：弹出菜单残留（HyperOS 实测点完整屏项后菜单不自动关闭，
+        // rootInActiveWindow 仍是菜单窗口，"下一步"在底层对话框里取不到，
+        // 不处理会卡死到 20s TTL）。依次尝试：
+        //   a) 再点一次整屏项——部分 popup 首次点击只改选中态，二次才 dismiss
+        //   b) 对菜单根节点发 ACTION_DISMISS
+        //   c) 全局返回一次（弹出菜单优先消费返回键关闭自身，底层对话框保留）
+        if (appChoiceNode != null) {
+            if (!consentWholeScreenConfirmClicked) {
+                val wholeAgain = findNodeByTexts(root, wholeScreenChoiceTexts)
+                    ?.let { clickableSelfOrParentAny(it) }
+                if (wholeAgain != null) {
+                    consentWholeScreenConfirmClicked = true
+                    consentClicks++
+                    Log.i(logTag, "录屏选择器：二次点选整屏项以关闭弹出菜单（第 $consentClicks 次）")
+                    consentTrace("扫描#$consentScanCount 选择器二次点选整屏项关闭菜单（第 $consentClicks 次）")
+                    wholeAgain.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    return true
+                }
+            }
+            if (consentScanCount - consentPopupDismissAtScan >= 2) {
+                consentPopupDismissAtScan = consentScanCount
+                val dismissed = root.performAction(AccessibilityNodeInfo.ACTION_DISMISS)
+                consentTrace("扫描#$consentScanCount 选择器残留菜单 ACTION_DISMISS 结果=$dismissed")
+                if (!dismissed && !consentPopupBackSent) {
+                    consentPopupBackSent = true
+                    Log.i(logTag, "录屏选择器：ACTION_DISMISS 无效，发一次全局返回关闭弹出菜单")
+                    consentTrace("扫描#$consentScanCount 选择器残留菜单改走 GLOBAL_ACTION_BACK")
+                    performGlobalAction(GLOBAL_ACTION_BACK)
+                }
+            }
+            // 菜单还在期间严格挡住，不放行常规确认按钮
+            return true
+        }
 
         // 选择器痕迹消失：已进入最终确认页，放行给常规逻辑点"共享屏幕/开始"
         return false
