@@ -101,7 +101,9 @@ class InputService : AccessibilityService() {
         @Volatile
         private var consentSince = 0L
         private const val CONSENT_TTL_MS = 20_000L
-        private const val CONSENT_MAX_CLICKS = 4
+        // 选择器完整链：展开下拉(1)+选整屏(1)+下一步(1)+最终确认(1)=4，
+        // 留 2 次余量应对下拉展开失败重试与多级确认
+        private const val CONSENT_MAX_CLICKS = 6
 
         /**
          * 本轮闸门期间是否真的"见到"过系统录屏确认框窗口（扫描时包名命中白名单）。
@@ -833,6 +835,12 @@ class InputService : AccessibilityService() {
     private var consentNoButtonTraceAt = 0L
     // 本轮闸门是否已点过"整个屏幕"单选项（选择器只点一次，防止每轮重复点）
     private var consentWholeScreenChosen = false
+    // 粘性选择器标志：一旦在本轮闸门中确认过两步选择器，后续扫描即使
+    // rootInActiveWindow 瞬时切到别的窗口树也不回落常规确认逻辑
+    private var consentChooserConfirmed = false
+    // 应用范围下拉是否已尝试展开（HyperOS 整屏项折叠在下拉菜单里）
+    private var consentDropdownExpanded = false
+    private var consentDropdownExpandAtScan = 0
     // 关键证据：ROM 实际使用的弹窗宿主包名，每个未知包名每轮只记一次
     private val consentUnknownPkgsTraced = hashSetOf<String>()
 
@@ -984,6 +992,9 @@ class InputService : AccessibilityService() {
         consentEndTraced = false
         consentNoButtonTraceAt = 0L
         consentWholeScreenChosen = false
+        consentChooserConfirmed = false
+        consentDropdownExpanded = false
+        consentDropdownExpandAtScan = 0
         consentUnknownPkgsTraced.clear()
         consentTrace(
             "闸门已武装 sdk=${Build.VERSION.SDK_INT} " +
@@ -1085,46 +1096,74 @@ class InputService : AccessibilityService() {
 
     /**
      * 处理"整个屏幕/单个应用"两步选择器。
-     * @return true=当前窗口是选择器且本轮扫描已接管（调用方跳过常规确认按钮逻辑）；
-     *         false=不是选择器，走简化确认框的常规按钮匹配
+     * @return true=选择器流程已接管本轮扫描（调用方跳过常规确认按钮逻辑）；
+     *         false=不是选择器（或已走到最终确认页），走常规按钮匹配
      *
-     * 动作顺序（每轮扫描最多一个动作，400ms 后的下一轮继续）：
-     * 1. 找到"整个屏幕"单选项且本轮还没点过 → 点选它
-     * 2. 已选整屏（或 ROM 无单选项节点）→ 点"下一步"
-     * 3. 翻页后的最终确认页不再含单应用入口 → 返回 false 交给常规逻辑点"共享屏幕/开始"
-     * 安全底线：识别为选择器但找不到整屏选项时，不点任何确认按钮，避免单应用授权。
+     * HyperOS Android17 实测形态：应用范围是折叠下拉（"共享一个应用 ⌄"），
+     * 整屏项不在当前控件树里，必须先点应用范围行展开弹出菜单再选。
+     *
+     * 状态机（每轮扫描最多一个动作，400ms 后的下一轮继续）：
+     * 1. 粘性确认选择器后，整屏项可见 → 直接点选
+     * 2. 整屏项不可见 → 点应用范围行展开下拉（失败允许隔 3 轮重试）
+     * 3. 整屏已选 → 点"下一步"
+     * 4. 选择器痕迹消失且无"下一步" → 最终确认页，放行常规逻辑
+     * 安全底线：选择器确认期间任何情况下都不放行常规确认按钮，杜绝单应用授权。
      */
     private fun handleProjectionChooser(root: AccessibilityNodeInfo, pkg: String): Boolean {
-        val appChoiceNode = findNodeByTexts(root, projectionAppChoiceTexts) ?: return false
-        if (!consentChoiceTraced) {
-            consentChoiceTraced = true
-            consentTrace(
-                "扫描#$consentScanCount 检测到两步式选择器（含\"${nodeLabel(appChoiceNode)}\"），" +
-                    "接管自动点选 pkg=$pkg"
-            )
+        val appChoiceNode = findNodeByTexts(root, projectionAppChoiceTexts)
+        // 粘性识别：本轮闸门一旦确认过选择器，即使某轮 rootInActiveWindow
+        // 瞬时切到其他窗口树（实测 HyperOS 会切到含隐藏"共享屏幕"节点的窗口），
+        // 也绝不回落常规逻辑误带单应用范围确认
+        if (appChoiceNode == null && !consentChooserConfirmed) return false
+        if (appChoiceNode != null) {
+            consentChooserConfirmed = true
+            if (!consentChoiceTraced) {
+                consentChoiceTraced = true
+                consentTrace(
+                    "扫描#$consentScanCount 检测到两步式选择器（含\"${nodeLabel(appChoiceNode)}\"），" +
+                        "接管自动点选 pkg=$pkg"
+                )
+            }
         }
 
-        // 1. 先选"整个屏幕"（只点一次；部分 ROM 选中态 isSelected 不可靠，用标志位兜底）
+        // 阶段 1：选"整个屏幕"（只点一次；部分 ROM 选中态 isSelected 不可靠，用标志位兜底）
         if (!consentWholeScreenChosen) {
             val wholeNode = findNodeByTexts(root, wholeScreenChoiceTexts)
-            val clickable = wholeNode?.let { clickableSelfOrParentAny(it) }
-            if (clickable != null) {
+            val wholeClickable = wholeNode?.let { clickableSelfOrParentAny(it) }
+            if (wholeClickable != null) {
                 consentWholeScreenChosen = true
                 consentClicks++
                 val label = nodeLabel(wholeNode)
                 Log.i(logTag, "录屏选择器：点选\"$label\"（第 $consentClicks 次）")
                 consentTrace("扫描#$consentScanCount 选择器点选整屏项\"$label\"（第 $consentClicks 次）")
-                clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                wholeClickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                 return true
             }
-            // 选择器确凿存在但找不到整屏项：ROM 文案未知，禁止确认单应用，等人处理
+            // 整屏项不可见：HyperOS 风格折叠在"应用范围"下拉菜单里，
+            // 点应用范围行（可点击容器）展开；展开失败隔 3 轮允许重试一次
+            if (appChoiceNode != null) {
+                val row = clickableSelfOrParentAny(appChoiceNode)
+                val canRetryExpand = !consentDropdownExpanded ||
+                    consentScanCount - consentDropdownExpandAtScan >= 3
+                if (row != null && canRetryExpand) {
+                    consentDropdownExpanded = true
+                    consentDropdownExpandAtScan = consentScanCount
+                    consentClicks++
+                    Log.i(logTag, "录屏选择器：展开应用范围下拉（第 $consentClicks 次）")
+                    consentTrace("扫描#$consentScanCount 选择器展开应用范围下拉（第 $consentClicks 次）")
+                    row.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    return true
+                }
+            }
+            // 整屏项看不到、下拉也无法展开：禁止任何确认，TTL 交回用户
             consentTrace(
-                "扫描#$consentScanCount 选择器未找到整屏选项，跳过本轮点击（防止单应用授权）pkg=$pkg"
+                "扫描#$consentScanCount 选择器未找到整屏选项且下拉无法展开，" +
+                    "跳过本轮点击（防止单应用授权）pkg=$pkg"
             )
             return true
         }
 
-        // 2. 整屏已选 → 点"下一步"翻到最终确认页
+        // 阶段 2：整屏已选 → 点"下一步"翻到最终确认页
         val nextNode = findNodeByTexts(root, nextStepTexts)
         val nextClickable = nextNode?.let { clickableSelfOrParentAny(it) }
         if (nextClickable != null) {
@@ -1136,8 +1175,11 @@ class InputService : AccessibilityService() {
             return true
         }
 
-        // 3. 整屏已选但本页没有"下一步"：可能最终确认按钮就在同页，
-        //    放行给常规逻辑（positiveTexts）处理；单应用入口仍在但整屏已选，安全
+        // 阶段 3：仍在选择器页（单应用入口还在）但没找到"下一步"：
+        // 严格挡住，不放行常规确认按钮
+        if (appChoiceNode != null) return true
+
+        // 选择器痕迹消失：已进入最终确认页，放行给常规逻辑点"共享屏幕/开始"
         return false
     }
 
