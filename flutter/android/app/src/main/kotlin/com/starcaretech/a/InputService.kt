@@ -901,7 +901,11 @@ class InputService : AccessibilityService() {
     private val positiveTexts = setOf(
         "立即开始", "开始投屏", "立即投屏", "开始共享", "屏幕录制",
         "开始", "允许", "同意", "继续", "确定",
-        "start now", "start casting", "start", "allow", "continue", "ok", "got it"
+        // HyperOS 4.0 / Android 17（小米 25097RP43C 实测）：确认框按钮改为"共享屏幕"，
+        // 旧词库全部 miss，49 次扫描零点击导致无人值守链卡死在最后一步
+        "共享屏幕", "立即共享",
+        "start now", "start casting", "start", "allow", "continue", "ok", "got it",
+        "share screen", "start sharing", "share now"
     )
     private val negativeTexts = setOf(
         "取消", "拒绝", "不要再询问", "cancel", "deny", "don't", "no thanks"
