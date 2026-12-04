@@ -107,6 +107,10 @@ remote_diag 文件内含两种格式，都要看：
 | `shellOutputSaysKeyguardLocked()` | 解析 STAGE_POST_KEYGUARD 后回读段，任一字段 =true 判解屏软失败；字段缺失不误判 |
 | companion `noteTransparentActivityCreate()` | 透明页 onCreate 打点，供 onTaskRemoved 判据2 使用 |
 | 看门狗自愈链 `checkFrameStall` | 帧停滞 → 软重建 #1(~6s) → #2(~12s) → 作废 token + reauth(~18s) |
+| `handleProjectionChooser()`（InputService） | 录屏范围选择器状态机：展开下拉→整屏项只点一次→弹窗残留 DISMISS/BACK→下一步→可见确认按钮才放行；返回 true 即接管本轮，常规确认逻辑被跳过 |
+| `countNodesByTexts()`（InputService） | 词库命中节点计数；`>=2` 判弹出菜单开着（行标签+菜单项），与"树中同时含单应用+整屏项"构成弹窗双信号 |
+| `startConsentRescue()`（InputService） | 闸门武装入口，所有 consent* 状态字段（粘性标志/下拉/BACK 一次标志）在此重置，不跨授权轮次污染 |
+| 词库 `positiveTexts` / `projectionAppChoiceTexts` / `wholeScreenChoiceTexts` / `nextStepTexts` | 确认按钮 / 单应用侧（选择器识别，刻意不含整屏静态标签）/ 整屏选项 / 下一步，全部精确匹配；新 ROM 文案漂移照闸门结束行控件树补词库 |
 
 关键常量（顶层 const，grep 常量名取当前值；9d18b8321 调整后）：
 
@@ -122,6 +126,7 @@ remote_diag 文件内含两种格式，都要看：
 | `RESTORE_RACE_WINDOW_MS` | 3000 | restore/shell 竞争窗口（旧 5000） |
 | `PROJECTION_REQUEST_TIMEOUT_MS` | 30000 | 授权闸门兜底（旧 45000） |
 | `SCREEN_WAKE_ON_CONNECT_MS` | 20000 | 连入亮屏持锁（旧 30000） |
+| `CONSENT_TTL_MS` / `CONSENT_MAX_CLICKS`（InputService） | 20000 / 6 | 无障碍确认闸门 TTL 与点击上限（完整链：展开+整屏+下一步+确认=4，留 2 次余量；DISMISS/BACK 不计点击） |
 
 路径：`flutter/android/app/src/main/kotlin/com/starcaretech/a/PermissionRequestTransparentActivity.kt`
 
@@ -232,7 +237,7 @@ remote_diag 文件内含两种格式，都要看：
   video_service "wait for start" 空转）
 ```
 
-修复（handleProjectionChooser 取代旧的"检测到就放弃"策略）：
+修复（handleProjectionChooser 取代旧的"检测到就放弃"策略；**以下为初版，现行逻辑以本模式末尾"四次实测/最终方案"为准**）：
 1. 词库补"共享一个应用/选择一个应用"，新增 wholeScreenChoiceTexts（整个屏幕/全部屏幕…）
    与 nextStepTexts（下一步/next）；
 2. 扫描顺序：点整屏单选（clickableSelfOrParentAny 放宽容器类型，只点一次）→ 下一步
@@ -283,7 +288,7 @@ rootInActiveWindow 持续是菜单窗口（控件树只剩「共享整个屏幕/
 | ROM | MediaProjection 行为 |
 |-----|---------------------|
 | vivo Android 16 | 锁屏 0.4s 内 onStop 收回；内存 token 恢复 2 次后硬上限（gen=3 必僵尸）；透明页 requestDismissKeyguard 20ms 级 onDismissError 被拒；FSI 锁屏上自动展开的透明页独立 task 百毫秒级被清，连带误投 onTaskRemoved（已被双判据兜住，PA2573 实测） |
-| 小米 HyperOS 4.0 / Android 17（25097RP43C yupei 平板） | 无密码滑动锁屏；锁屏即 onStop 且内存恢复同代次硬上限（totalRestore>=2 后必僵尸，与 vivo 同构，onStop 作废已验证生效）；wm dismiss-keyguard/MENU 无效但双上滑（300ms+屏底 500ms）可解散，回读 true→false 已验证；录屏确认框宿主 com.android.systemui，**按钮文案「共享屏幕」**（d507c3be8 已补）；**无视 createConfigForDefaultDisplay 随机弹简化框/两步选择器**，选择器默认选中「共享一个应用」（一字之差漏判致单应用授权零帧，模式 E）；上滑清理最近任务时系统补发 onTaskRemoved（SwipeUpClean，双判据不命中→confirmed 属正确） |
+| 小米 HyperOS 4.0 / Android 17（25097RP43C yupei 平板） | 无密码滑动锁屏；锁屏即 onStop 且内存恢复同代次硬上限（totalRestore>=2 后必僵尸，与 vivo 同构，onStop 作废已验证生效）；wm dismiss-keyguard/MENU 无效但双上滑（300ms+屏底 500ms）可解散，回读 true→false 已验证；录屏确认框宿主 com.android.systemui，**按钮文案「共享屏幕」**（d507c3be8 已补）；**无视 createConfigForDefaultDisplay 随机弹简化框/两步选择器**，选择器默认选中「共享一个应用」（一字之差漏判致单应用授权零帧，模式 E）；整屏项折叠在「应用范围」下拉弹窗中，**点选项后弹窗关闭行为不稳定**（同机有时即关有时不关，二次点击选项会重开弹窗重置选择，已禁用，只准 DISMISS/BACK 关）；rootInActiveWindow 会瞬时切到含隐藏「共享屏幕」节点的窗口，放行最终确认前必须校验 isVisibleToUser；上滑清理最近任务时系统补发 onTaskRemoved（SwipeUpClean，双判据不命中→confirmed 属正确） |
 | OPPO ColorOS | mDNS `_adb-tls-connect` 不广播 |
 | 小米 MIUI（旧版参考） | 锁屏后短时间收回；手势解散常要求屏底边缘起、长时长上滑 |
 | 通用 | PermissionRequestTransparentActivity 独立 task（taskAffinity=""），finish 可能触发 ROM task 清理 side effect；排查任何"服务莫名销毁"都先核对 onTaskRemoved 判据快照，再考虑其他销毁路径；shell 命令 rc=0 不等于生效，解散类操作必须回读 keyguard 字段定性 |
