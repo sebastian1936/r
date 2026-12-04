@@ -149,8 +149,15 @@ class PermissionRequestTransparentActivity: Activity() {
         // 对全屏 Intent 的重复展开、多触发源重复 startActivity），绝不重弹
         // 系统确认框——重弹会新建 MediaProjection 顶掉正在进行的被控采集，
         // 并把整个 App 带到前台（MIUI/OriginOS 上表现为"一被远程就弹前台"）。
-        if (MainService.hasActiveProjection()) {
-            Log.i(logTag, "录屏会话已存活，忽略重复的授权请求，直接关闭透明页")
+        // shell 无人值守入口采用激进口径：未验证会话只给 2s 宽限，锁屏 restore
+        // 出的僵尸会话超 2s 即放行重授权（健康会话仍被保护，不会顶掉正常采集）。
+        val hasActiveProjection = if (recoveryEntry == "shell") {
+            MainService.hasActiveProjectionForShellEntry()
+        } else {
+            MainService.hasActiveProjection()
+        }
+        if (hasActiveProjection) {
+            Log.i(logTag, "录屏会话已存活，忽略重复的授权请求，直接关闭透明页 entry=$recoveryEntry")
             traceEntrySnapshot("active_projection_finish")
             finish()
             return

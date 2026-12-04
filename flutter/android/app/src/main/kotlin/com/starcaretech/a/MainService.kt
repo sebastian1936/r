@@ -82,22 +82,38 @@ const val PROJECTION_FUSE_MAX_FAILURES = 2
 const val ZERO_FRAME_REAUTH_MAX = 2
 /** 熔断后零帧现场的上报节流，避免看门狗每 tick 刷一条 */
 const val ZERO_FRAME_FUSED_REPORT_INTERVAL_MS = 60_000L
+/**
+ * 内存 token 恢复僵尸作废阈值：同一授权 token 第 N 次内存恢复出的会话若在
+ * onStop 时仍全程零帧（healthy 从未翻转），实锤 ROM 恢复代次硬上限
+ * （vivo Android16 / HyperOS Android17 均实测第 3 代必僵尸），立即作废内存
+ * 与落盘 token，后续直接走重新授权，不再复用必然僵尸的 token。
+ * 新鲜用户授权成功后 memoryRestoreTotalCount 清零，按 token 重新计数。
+ */
+const val MEM_RESTORE_ZOMBIE_THRESHOLD = 2
+/** ADB 解屏软失败（回读 keyguard 仍显示）的诊断上报节流 */
+const val ADB_DISMISS_REPORT_INTERVAL_MS = 60_000L
 
 /**
  * 新 projection 代次建立后、首帧到达前的"启动宽限"：宽限内未验证会话仍视为
  * 存活，防止刚授权成功、首批帧尚在路上（正常 1~2s）的新会话被重复授权请求
  * 顶掉；超过宽限仍零帧则按僵尸会话处理（与 [NO_FRAME_EVER_MS] 探针阈值对齐）。
  */
-const val PROJECTION_UNVERIFIED_GRACE_MS = 10_000L
+const val PROJECTION_UNVERIFIED_GRACE_MS = 6_000L
+/**
+ * ADB shell 无人值守入口的激进宽限：shell 链本身要跑 2~3s，到达透明页时
+ * restore 出的会话至少已 2s 龄。该入口只保护"2s 内的极新会话"与已证实供帧的
+ * 健康会话，超 2s 仍 unverified 一律放行重授权——避免锁屏僵尸把 shell 链永久挡在门外。
+ */
+const val SHELL_ENTRY_UNVERIFIED_GRACE_MS = 2_000L
 /** 系统静默拒绝（确认框根本没弹出、resultCode=0 极速返回）后的自动重试上限 */
 const val SILENT_REJECT_MAX_RETRIES = 2
-/** 静默拒绝两次重试之间的间隔（透明页 30s 自毁与闸门 45s 兜底内可容纳两轮） */
-const val SILENT_REJECT_RETRY_DELAY_MS = 5_000L
+/** 静默拒绝两次重试之间的间隔（透明页 30s 自毁与闸门 30s 兜底内可容纳两轮） */
+const val SILENT_REJECT_RETRY_DELAY_MS = 3_000L
 /** 判定"系统静默拒绝"的最大返回耗时：耗时低于此且确认框从未出现，视为 ROM 瞬拒 */
 const val SILENT_REJECT_FAST_MS = 1_500L
 
 // 开机全自动恢复录屏（实验，仅无安全锁屏设备）：BOOT_COMPLETED 后的武装窗口，
-// 以及两次补弹延时（与透明页 30s 自毁、授权闸门 45s 兜底超时对齐）
+// 以及两次补弹延时（与透明页 30s 自毁、授权闸门 30s 兜底超时对齐）
 const val BOOT_AUTO_PROMPT_WINDOW_MS = 150_000L
 const val BOOT_AUTO_PROMPT_RETRY1_MS = 45_000L
 const val BOOT_AUTO_PROMPT_RETRY2_MS = 90_000L
@@ -118,29 +134,32 @@ private val LOGCAT_TAG_RE =
 
 // 帧停滞看门狗：仅在屏幕经历过「息屏→亮屏/解锁」或 VirtualDisplay onResumed
 // 之后才开始判定（部分 ROM 静态画面本就不持续推帧，纯无帧不能作为判据）。
-// tick 3s；恢复事件后 6s 一帧没来即判定采集链僵死；采集刚（重）建给 8s 宽限；
-// 60s 窗口内最多软重建 2 次，仍无帧则判 projection 僵尸、走重新授权。
-// 实际时间线（解锁后）：~6s 第一次软重建 → ~17s 第二次 → ~26s 重新授权
-const val FRAME_WATCHDOG_INTERVAL_MS = 3_000L
-const val FRAME_STALL_THRESHOLD_MS = 6_000L
-const val FRAME_STALL_GRACE_MS = 8_000L
-const val STALL_REBUILD_WINDOW_MS = 60_000L
+// tick 2s；恢复事件后 4s 一帧没来即判定采集链僵死；采集刚（重）建给 5s 宽限；
+// 30s 窗口内最多软重建 2 次，仍无帧则判 projection 僵尸、走重新授权。
+// 实际时间线（解锁后）：~6s 第一次软重建 → ~12s 第二次 → ~18s 重新授权
+// （旧参数为 ~27s，主控用户等待过长容易主动断开）
+const val FRAME_WATCHDOG_INTERVAL_MS = 2_000L
+const val FRAME_STALL_THRESHOLD_MS = 4_000L
+const val FRAME_STALL_GRACE_MS = 5_000L
+const val STALL_REBUILD_WINDOW_MS = 30_000L
 const val STALL_REBUILD_MAX = 2
+/** beginAwaitingFrames 后追加的一次提前巡检延迟（与 tick 对齐，比等下个周期更快） */
+const val STALL_RECHECK_DELAY_MS = 2_000L
 // 无事件静默探针：息屏恢复后这么久仍无帧，且重建链未触发，主动上传诊断（只传一次）
-const val SILENT_NO_FRAME_MS = 15_000L
+const val SILENT_NO_FRAME_MS = 10_000L
 // 亮屏宽限：屏幕从灭到亮后，正常 ROM 恢复 VirtualDisplay 供帧也需要 1~2s，
 // 亮屏后该窗口内不做无帧探针上报，避免恢复途中的瞬时无帧被误报
-const val SCREEN_ON_GRACE_MS = 8_000L
+const val SCREEN_ON_GRACE_MS = 5_000L
 // 采集启动后零帧探针：startCapture 成功后这么久一帧都没收到（仅亮屏时判定），
 // 覆盖"从未息屏、一连入就等待画面传输"的僵死场景（只上报、不重建）
-const val NO_FRAME_EVER_MS = 10_000L
+const val NO_FRAME_EVER_MS = 6_000L
 // VirtualDisplay.onResumed 若发生在本次采集启动后该窗口内，视为我们自己
 // stop/start 切 surface 引起，不触发停滞判定（防止重连后静态桌面误重建）
 const val SELF_RESUME_SUPPRESS_MS = 3_000L
-// 主控连入时主动亮屏的持续时长：覆盖帧停滞看门狗两次软重建+等帧窗口
-// （最坏时间线约 26s），之后无人操作随系统正常灭屏；期间任意触摸事件
-// 再按原逻辑续 5s
-const val SCREEN_WAKE_ON_CONNECT_MS = 30_000L
+// 主控连入时主动亮屏的持续时长：覆盖帧停滞看门狗两次软重建+升级窗口
+// （最坏时间线约 18s），之后无人操作随系统正常灭屏；升级后透明页自身
+// setTurnScreenOn 会接续亮屏；期间任意触摸事件再按原逻辑续 5s
+const val SCREEN_WAKE_ON_CONNECT_MS = 20_000L
 // 授权前（密码输入窗口）亮屏保活时长：纯密码模式下空密码试探不产生
 // add_connection 事件，由 Rust on_open 的 pre_login_connection 提前通知。
 // 必须显著大于被控/中继两侧 30s 静默断连阈值，给慢速手动输入留足余量；
@@ -367,20 +386,20 @@ class MainService : Service() {
         // 无障碍连入自愈失败的引导通知（区别于录屏恢复通知）
         const val INPUT_RECOVERY_NOTIFY_ID = 3
 
-        /** ADB shell 无人值守自动恢复：两次发起的最小间隔（节流） */
-        private const val ADB_RECOVER_THROTTLE_MS = 30_000L
+        /** ADB shell 无人值守自动恢复：两次发起的最小间隔（节流，需短于看门狗 ~18s 升级链） */
+        private const val ADB_RECOVER_THROTTLE_MS = 12_000L
         /** 连续失败此次数后熔断，仅按探活间隔重试（无线调试可能被 ROM 关闭） */
         private const val ADB_RECOVER_MAX_FAILURES = 3
         /** 熔断后的探活间隔：给无线调试被重新打开留恢复窗口 */
         private const val ADB_RECOVER_PROBE_MS = 10 * 60_000L
         /**
          * restore 刚完成时跳过 shell 链的竞争窗口：
-         * onProjectionInvalid 提交 ADB shell 异步脚本（需 ~3s 跑完 am start），
+         * onProjectionInvalid 提交 ADB shell 异步脚本（需 ~2s 跑完 am start），
          * 亮屏广播几乎同时触发 restore → startCapture，shell 链晚到会被
          * PermissionRequestTransparentActivity.hasActiveProjection() 挡掉
          * （但 restore 出来的会话可能是僵尸）。窗口内让看门狗先判断再走 ADB。
          */
-        private const val RESTORE_RACE_WINDOW_MS = 5_000L
+        private const val RESTORE_RACE_WINDOW_MS = 3_000L
 
         /**
          * onTaskRemoved 副作用判定窗口：透明授权页 onCreate 后该时长内收到的
@@ -411,6 +430,15 @@ class MainService : Service() {
          * 本判断对其返回 false，放行重新授权，不再被僵尸对象占坑封死。
          */
         fun hasActiveProjection(): Boolean = aliveInstance?.hasUsableProjection() ?: false
+
+        /**
+         * ADB shell 无人值守入口专用门控：口径比 [hasActiveProjection] 更激进，
+         * 未验证会话只给 [SHELL_ENTRY_UNVERIFIED_GRACE_MS] 极短宽限。已证实供帧的
+         * 健康会话仍被保护（不会重弹顶掉正常采集）；锁屏 restore 出的僵尸会话
+         * 超 2s 即放行 shell 重授权，不再被 10s 级宽限挡在门外。
+         */
+        fun hasActiveProjectionForShellEntry(): Boolean =
+            aliveInstance?.hasUsableProjection(aggressiveGrace = true) ?: false
 
         /**
          * 透明授权页识别到"系统静默拒绝"（确认框未展示即 resultCode=0 极速返回）
@@ -487,7 +515,7 @@ class MainService : Service() {
         private var projectionRequestInFlight = false
         private val projectionGateLock = Any()
         private val projectionGateHandler = Handler(Looper.getMainLooper())
-        private const val PROJECTION_REQUEST_TIMEOUT_MS = 45_000L
+        private const val PROJECTION_REQUEST_TIMEOUT_MS = 30_000L
         private val projectionGateTimeout = Runnable {
             // Activity 被系统杀死/回调丢失时兜底释放闸门，避免永久锁死
             synchronized(projectionGateLock) { projectionRequestInFlight = false }
@@ -619,6 +647,12 @@ class MainService : Service() {
     /** ADB shell 自动恢复连续失败次数（熔断：无线调试被 ROM 关闭时不空转） */
     @Volatile
     private var adbRecoverFailures = 0
+    /** wm dismiss-keyguard/上滑执行后回读 keyguard 仍显示的连续次数（软失败，仅诊断不熔断） */
+    @Volatile
+    private var adbDismissIneffectiveCount = 0
+    /** 上次解屏软失败诊断上报时刻（节流，避免每次 shell 链都上传） */
+    @Volatile
+    private var lastAdbDismissReportMs = 0L
     /** 上次内存/落盘 token 静默恢复成功时刻（用于 tryAdbShellAutoRecovery 竞争窗口门控） */
     @Volatile
     private var lastRestoreOkMs = 0L
@@ -1044,7 +1078,7 @@ class MainService : Service() {
         )
         serviceHandler?.let { h ->
             h.removeCallbacks(frameStallCheckOnce)
-            h.postDelayed(frameStallCheckOnce, 3_000L)
+            h.postDelayed(frameStallCheckOnce, STALL_RECHECK_DELAY_MS)
         }
     }
 
@@ -1439,6 +1473,8 @@ class MainService : Service() {
                             // 用户完成了一次有效授权：历史短命失败计数全部清零，
                             // 否则熔断后手动成功一次，下次单次抖动又会立即熔断
                             shortLivedProjectionFailures = 0
+                            // 新 token 的内存恢复代次从零起算，ROM 恢复硬上限按 token 计数
+                            memoryRestoreTotalCount = 0
                             // ADB shell 恢复熔断同步解除；静默拒绝自动重试计数一并清零
                             adbRecoverFailures = 0
                             silentRejectRetries = 0
@@ -1845,6 +1881,11 @@ class MainService : Service() {
             return
         }
         val livedMs = SystemClock.elapsedRealtime() - projectionEstablishedMs
+        // 健康位/来源/恢复次数在下方复位前快照：供系统 onStop 路径（fromStall=false）
+        // 判定"内存恢复僵尸"——fromStall=true 的作废已在 checkFrameStall 完成，不重复处理
+        val invalidOrigin = projectionOrigin
+        val wasHealthy = projectionHealthy
+        val memRestoreCount = memoryRestoreTotalCount
         if (isStart) {
             // 标记：录屏恢复后要自动续采集（区别于客户端主动断开的 stop_capture）
             resumeWanted = true
@@ -1861,6 +1902,30 @@ class MainService : Service() {
                 "fromStall=$fromStall lived=${livedMs}ms totalFrames=$frameTotalCounter"
         )
 
+        // 僵尸实锤（系统 onStop 路径）：内存 token 恢复出的会话存活到被收回都没产出
+        // 一帧（healthy 从未翻转），且同一授权 token 已恢复到代次硬上限。再保留 token
+        // 只会让下次 tryRestoreMediaProjection 复用同一个必然僵尸的对象、白跑一轮
+        // 看门狗（HyperOS Android17 gen=3 / vivo Android16 实测同构）。立即作废内存
+        // 与落盘 token，后续恢复直接走系统确认框/ADB shell 重新授权。
+        // 首两次恢复不作废：会话可能全程处于锁屏期（锁屏本就不产帧），解锁后仍可救回。
+        if (!fromStall && invalidOrigin == "mem" && !wasHealthy &&
+            memRestoreCount >= MEM_RESTORE_ZOMBIE_THRESHOLD
+        ) {
+            Log.w(
+                logTag,
+                "内存恢复第 $memRestoreCount 次会话仍全程零帧即被收回，判定 ROM 恢复代次硬上限，" +
+                    "作废内存/落盘 token，后续走重新授权"
+            )
+            captureDiag(
+                "mp zombie 实锤于 onStop：origin=mem totalRestore=$memRestoreCount " +
+                    "lived=${livedMs}ms totalFrames=$frameTotalCounter，作废内存/落盘 token"
+            )
+            inMemoryProjectionIntent = null
+            runCatching { MediaProjectionTokenStore.clear(this) }
+                .onFailure { Log.w(logTag, "作废落盘 projection token 失败", it) }
+            reportCaptureStall("zombie_token_invalidated_onstop")
+        }
+
         val fused = if (livedMs < PROJECTION_STABLE_LIFETIME_MS) {
             recordProjectionFailure()
         } else {
@@ -1871,7 +1936,7 @@ class MainService : Service() {
         if (fromStall) {
             // 关键现场：走到这说明软重建也救不回。用户能否无感恢复取决于引导结局：
             // 被控时 App 在后台通常得到 background_notice——只发通知等人点，
-            // 这正是"30 秒仍无画面"的典型落点
+            // 这正是"十几秒仍无画面"的典型落点（新参数下看门狗升级链约 18s）
             val outcome = promptProjectionRecovery(fused)
             captureDiag(
                 "projection invalidated（帧停滞升级）：lived=${livedMs}ms fused=$fused " +
@@ -1978,7 +2043,7 @@ class MainService : Service() {
                 logTag,
                 "非可交互前台（亮屏=$screenOn 解锁=$unlocked 前台=$foreground），仅通知引导，不自动弹录屏框"
             )
-            // 被控时 App 必然在后台：这是"30 秒仍无画面"的典型结局。
+            // 被控时 App 必然在后台：这是"十几秒仍无画面"的典型结局。
             // 无人值守兜底：已配对无线 ADB 时，由 shell(uid 2000，豁免 BAL)
             // 自动亮屏/解散无密码锁屏/拉起授权页，无障碍随后自动点确认，
             // 不依赖任何人点通知；未配对/有安全锁屏时内部自行短路。
@@ -2054,25 +2119,32 @@ class MainService : Service() {
     /**
      * 当前 projection 会话是否"可信任"：对象存在且满足以下任一条件——
      * 1. 已实际产出首帧（[projectionHealthy]=true）；
-     * 2. 建立尚在 [PROJECTION_UNVERIFIED_GRACE_MS] 启动宽限内（首批帧正常 1~2s 到达）。
+     * 2. 建立尚在启动宽限内（首批帧正常 1~2s 到达）。
      * 宽限外仍未供帧的 unverified 会话视为僵尸，返回 false 以放行重新授权。
      *
      * 额外门控：若 isStart=true 且 captureStartedMs 已走过宽限仍零帧，即使会话建立时间短
      * 也视为僵尸（区分"刚建立还没 startCapture"与"startCapture 后真不供帧"）。
+     *
+     * @param aggressiveGrace true=ADB shell 入口专用，采用
+     * [SHELL_ENTRY_UNVERIFIED_GRACE_MS] 极短宽限（shell 链自身耗时 2~3s，到达时
+     * 新会话必然已超过该宽限），健康会话仍受保护，僵尸会话尽早放行重授权。
      */
-    private fun hasUsableProjection(): Boolean {
+    private fun hasUsableProjection(aggressiveGrace: Boolean = false): Boolean {
         if (mediaProjection == null) return false
         if (projectionHealthy) return true
+        val graceMs = if (aggressiveGrace) SHELL_ENTRY_UNVERIFIED_GRACE_MS
+        else PROJECTION_UNVERIFIED_GRACE_MS
         val now = SystemClock.elapsedRealtime()
         val age = now - projectionGenEstablishedMs
-        if (age > PROJECTION_UNVERIFIED_GRACE_MS) return false
+        if (age > graceMs) return false
         // 已 startCapture 且宽限内仍零帧：视为僵尸（看门狗接手前的主动放行）
         if (captureStartedMs != 0L) {
             val sinceCapture = now - captureStartedMs
-            if (sinceCapture > PROJECTION_UNVERIFIED_GRACE_MS) {
+            if (sinceCapture > graceMs) {
                 captureDiag(
                     "hasUsableProjection: 僵尸判定 gen=$projectionGeneration " +
-                        "age=${age}ms sinceCapture=${sinceCapture}ms 宽限=${PROJECTION_UNVERIFIED_GRACE_MS}ms"
+                        "aggressive=$aggressiveGrace " +
+                        "age=${age}ms sinceCapture=${sinceCapture}ms 宽限=${graceMs}ms"
                 )
                 return false
             }
@@ -2138,11 +2210,12 @@ class MainService : Service() {
             )
             return
         }
-        // 竞争窗口门控：系统锁屏收回后，promptProjectionRecovery 提交 shell 脚本（需 ~3s 跑完），
+        // 竞争窗口门控：系统锁屏收回后，promptProjectionRecovery 提交 shell 脚本（需 ~2s 跑完），
         // 亮屏广播几乎同时触发 tryRestoreMediaProjection → restore 成功。若 shell 链在 restore
         // 之后才跑完 am start，PermissionRequestTransparentActivity 会被 hasActiveProjection
         // 挡掉——但 restore 出来的会话可能是僵尸（vivo Android16 gen=3 案例）。
-        // 解决：restore 刚完成时跳过 shell 链，等看门狗（~26s 自愈链）判定僵尸后再走 adb。
+        // 解决：restore 刚完成时跳过 shell 链，等看门狗（~18s 自愈链）判定僵尸后再走 adb；
+        // 透明页 shell 入口另有 2s 激进宽限，僵尸会话不会被长期占坑。
         val now = SystemClock.elapsedRealtime()
         val restoreGap = if (lastRestoreOkMs > 0L) now - lastRestoreOkMs else Long.MAX_VALUE
         if (restoreGap in 0 until RESTORE_RACE_WINDOW_MS) {
@@ -2190,11 +2263,12 @@ class MainService : Service() {
         adbRecoverExecutor.execute {
             val pkg = packageName
             // 单条复合脚本一次连接跑完，避免每个动作都付一次 mDNS 发现+TLS 往返。
-            // 每步输出 STAGE 标记与 keyguard 状态：回收日志可定位卡在亮屏/解散/拉页哪一步
+            // 每步输出 STAGE 标记与 keyguard 状态：回收日志可定位卡在亮屏/解散/拉页哪一步。
+            // sleep 取 0.5s（toybox 支持小数）：整条链压缩到 ~2s 内，减少主控无画面等待
             val script = buildString {
                 appendLine("input keyevent KEYCODE_WAKEUP 2>/dev/null")
                 appendLine("echo STAGE_wakeup_rc=\$?")
-                appendLine("sleep 1")
+                appendLine("sleep 0.5")
                 // 优先系统解散接口；被 ROM 拒绝（vivo 实测 requestDismissKeyguard 同路径）
                 // 时，下面的上滑手势兜底
                 appendLine("wm dismiss-keyguard 2>/dev/null")
@@ -2205,7 +2279,11 @@ class MainService : Service() {
                 appendLine("w=\${size%x*}; h=\${size#*x}")
                 appendLine("if [ -n \"\$w\" ] && [ -n \"\$h\" ]; then input swipe \$((w/2)) \$((h*4/5)) \$((w/2)) \$((h/5)) 300 2>/dev/null; fi")
                 appendLine("echo STAGE_swipe_rc=\$?")
-                appendLine("sleep 1")
+                appendLine("sleep 0.5")
+                // 上滑兜底后再次回读：Kotlin 侧只解析该标记之后的内容，据此判定
+                // dismiss/手势对此 ROM 是否真的有效（HyperOS 实测 rc=0 但锁屏仍在）
+                appendLine("echo STAGE_POST_KEYGUARD")
+                appendLine("dumpsys window 2>/dev/null | grep -E 'mShowingLockscreen|isStatusBarKeyguard|mDreamingLockscreen|keyguardShowing' | head -4")
                 // shell uid 2000 豁免 BAL；FLAG_ACTIVITY_NEW_TASK(0x10000000)
                 // 与 Service 侧 startActivity 的 flags 对齐；带自毁标记防永久挂起
                 appendLine("am start -n $pkg/.PermissionRequestTransparentActivity -a $ACT_REQUEST_MEDIA_PROJECTION --ez $EXT_BOOT_AUTO_CONSENT true --es $EXT_RECOVERY_ENTRY shell -f 0x10000000 2>&1")
@@ -2215,12 +2293,32 @@ class MainService : Service() {
                 val result = com.starcaretech.a.adb.AdbAuthManager
                     .executeShellScript(applicationContext, script)
                 if (result.connected) {
+                    // 连接本身可用：adbd 不可达熔断计数清零。解屏是否生效另算软失败
                     adbRecoverFailures = 0
-                    Log.i(logTag, "ADB shell 自动恢复脚本已执行，输出：${result.output.take(500)}")
-                    com.starcaretech.a.adb.AdbAuthManager.trace(
-                        applicationContext,
-                        "adb shell 自动恢复：已亮屏/解散锁屏/拉起授权页 output=${result.output.take(500)}"
-                    )
+                    if (shellOutputSaysKeyguardLocked(result.output)) {
+                        adbDismissIneffectiveCount += 1
+                        Log.w(
+                            logTag,
+                            "ADB 解屏软失败 #$adbDismissIneffectiveCount：wm dismiss/上滑 rc=0 " +
+                                "但回读 keyguard 仍显示，授权页将尝试锁屏之上直弹"
+                        )
+                        captureDiag(
+                            "adb recover: 解屏无效 #$adbDismissIneffectiveCount，" +
+                                "回读 keyguard 仍 true output=${result.output.take(300)}"
+                        )
+                        val reportNow = SystemClock.elapsedRealtime()
+                        if (reportNow - lastAdbDismissReportMs > ADB_DISMISS_REPORT_INTERVAL_MS) {
+                            lastAdbDismissReportMs = reportNow
+                            reportCaptureStall("adb_dismiss_ineffective")
+                        }
+                    } else {
+                        adbDismissIneffectiveCount = 0
+                        Log.i(logTag, "ADB shell 自动恢复脚本已执行，输出：${result.output.take(500)}")
+                        com.starcaretech.a.adb.AdbAuthManager.trace(
+                            applicationContext,
+                            "adb shell 自动恢复：已亮屏/解散锁屏/拉起授权页 output=${result.output.take(500)}"
+                        )
+                    }
                 } else {
                     adbRecoverFailures += 1
                     Log.w(
@@ -2238,6 +2336,19 @@ class MainService : Service() {
                 captureDiag("adb recover: 执行异常 #$adbRecoverFailures ${e.javaClass.simpleName}: ${e.message}")
             }
         }
+    }
+
+    /**
+     * 解析 shell 输出中 [STAGE_POST_KEYGUARD] 标记之后的 keyguard 回读段，
+     * 任一字段为 true 即判定锁屏仍在（解屏软失败）。标记缺失时退化为扫描全文；
+     * grep 不到任何字段（ROM 改了字段名）返回 false——不可证实则不误判失败。
+     */
+    private fun shellOutputSaysKeyguardLocked(output: String): Boolean {
+        val section = output.substringAfter("STAGE_POST_KEYGUARD", output)
+        val keyguardTrueRegex = Regex(
+            """(?:mDreamingLockscreen|mShowingLockscreen|isStatusBarKeyguard|keyguardShowing)\s*=\s*true"""
+        )
+        return keyguardTrueRegex.containsMatchIn(section)
     }
 
     /**
@@ -2264,7 +2375,7 @@ class MainService : Service() {
         adbRecoverExecutor.execute {
             val script = buildString {
                 appendLine("input keyevent KEYCODE_WAKEUP 2>/dev/null")
-                appendLine("sleep 1")
+                appendLine("sleep 0.5")
                 // WMS 系统级解散：App API requestDismissKeyguard 被 ROM 拒绝时，
                 // shell(uid 2000) 的 wm 命令仍可解散无密码锁屏
                 appendLine("wm dismiss-keyguard 2>/dev/null")
