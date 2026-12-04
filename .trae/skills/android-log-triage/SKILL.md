@@ -46,7 +46,7 @@ remote_diag 文件内含两种格式，都要看：
 | `adb recover: 解屏无效` / `adb_dismiss_ineffective` | 解散手段 rc=0 但回读 keyguard 仍 true 的软失败（只诊断不熔断，60s 节流上报） |
 | `STAGE_wakeup/menu/dismiss/swipe1/swipe2_rc`、`STAGE_POST_KEYGUARD` | shell 五手段解散链路各阶段 rc 与最终 keyguard 回读段，解析 `=true` 字段判定真实疗效 |
 | `闸门结束 reason=ttl_timeout` / `未找到可点的确认按钮` | 无障碍自动点击 20s 扫满未点中：紧接着的 `控件=[...]` 行含真实按钮文案，词库缺失时据此补 `InputService.positiveTexts`（HyperOS Android17 按钮为「共享屏幕」） |
-| `检测到两步式选择器` / `选择器展开应用范围下拉` / `选择器点选整屏项` / `选择器二次点选整屏项关闭菜单` / `ACTION_DISMISS 结果` / `GLOBAL_ACTION_BACK` / `选择器点击"下一步"` | 录屏范围选择器接管链：HyperOS 整屏项折叠在「应用范围」下拉里，需先展开→选整屏→（菜单残留时二次点击/DISMISS/BACK 关闭）→下一步→最终确认；见 `ACTION_DISMISS 结果=false` 且 BACK 后仍残留说明结构又变，照控件树调整 |
+| `检测到两步式选择器` / `选择器展开应用范围下拉` / `选择器点选整屏项` / `选择器弹出菜单仍开，ACTION_DISMISS 结果` / `GLOBAL_ACTION_BACK` / `选择器点击"下一步"` / `菜单已关但未取到可见的最终确认按钮` | 录屏范围选择器接管链：HyperOS 整屏项折叠在「应用范围」下拉里，需先展开→选整屏（仅点一次）→（菜单残留时 DISMISS/BACK 关闭）→下一步→可见确认按钮才放行；见 `ACTION_DISMISS 结果=false` 且 BACK 后仍残留说明结构又变，照控件树调整 |
 | `mp apply ok` 后连续多代 `totalFrames=0` 且确认框含「共享一个应用/应用范围/下一步」 | 单应用范围授权实锤：VirtualDisplay 只镜像所选应用，后台即零帧；查选择器处理日志确认是否误带默认单应用范围 |
 | `active_projection_finish`（含 entry=） | 透明页被门控挡回；entry=shell 时走 2s 激进宽限，其他入口走 6s 常规宽限 |
 | `adb recover:` | ADB shell 自动恢复链各阶段 |
@@ -251,10 +251,20 @@ remote_diag 文件内含两种格式，都要看：
 
 三次实测（26784cf 包，21:50 日志）再补一刀：**点完整屏项后 HyperOS 弹出菜单不自动关闭**，
 rootInActiveWindow 持续是菜单窗口（控件树只剩「共享整个屏幕/共享一个应用/应用不支持」），
-"下一步"在底层对话框取不到，状态机卡死到 20s TTL（50 次扫描 2 次点击）。修复三级兜底：
-①下一轮再点一次整屏项（首点可能只改选中态）→ ②根节点 ACTION_DISMISS（API22+）→
-③GLOBAL_ACTION_BACK 一次（弹出菜单优先消费返回键，底层对话框保留）；每级间隔 2 轮扫描，
-BACK 全局仅一次。TTL 结束行若仍见菜单三文案，说明三级兜底全灭，需照控件树再改。
+"下一步"在底层对话框取不到，状态机卡死到 20s TTL（50 次扫描 2 次点击）。
+
+四次实测（66d11c7 包，23:10 日志）推翻了"二次点击"方案并定型最终状态机：同一台 HyperOS
+弹窗关闭行为不稳定——21:50 点选项不关，23:10 首点即关。二次点击整屏项在"首点即关"时
+命中的是**下拉行标签**，把菜单重新打开（用户截图实证），随后瞬时切窗命中隐藏"共享屏幕"
+节点 → 带默认单应用范围授权成功但零帧（gen=3 totalFrames=212 不增，6s 看门狗作废）。
+最终方案（已实现）：
+- 整屏项**全程只点一次**，之后绝不再点任何选项；
+- 弹窗开判定两信号任一：`countNodesByTexts(单应用词)>=2`（行标签+菜单项）或
+  当前树同时含单应用项与整屏项（兼容 rootInActiveWindow 只返回弹窗子树）；
+- 弹窗开着只做 ACTION_DISMISS（间隔 2 轮）→ GLOBAL_ACTION_BACK 一次；
+- 弹窗关后必须找到**可见的**（isVisibleToUser）最终确认按钮才放行常规逻辑，
+  隐藏节点窗口继续阻挡，防瞬时切窗误授权。
+排查口诀：闸门 4 次点击 1.3s 关闭但该 gen 零帧 → 必是单应用范围误授权，查选择器埋点顺序。
 
 ## 6. 修复 + 埋点建议清单
 

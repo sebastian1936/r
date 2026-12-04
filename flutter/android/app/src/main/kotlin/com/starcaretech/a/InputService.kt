@@ -841,9 +841,6 @@ class InputService : AccessibilityService() {
     // 应用范围下拉是否已尝试展开（HyperOS 整屏项折叠在下拉菜单里）
     private var consentDropdownExpanded = false
     private var consentDropdownExpandAtScan = 0
-    // 整屏项二次确认点击：HyperOS 实测首次点击只改选中态、弹出菜单不关闭，
-    // 需要再点一次同一项触发菜单 dismiss
-    private var consentWholeScreenConfirmClicked = false
     // 残留弹出菜单的 dismiss/返回兜底（间隔 2 轮扫描，BACK 全局只发一次）
     private var consentPopupDismissAtScan = 0
     private var consentPopupBackSent = false
@@ -1001,7 +998,6 @@ class InputService : AccessibilityService() {
         consentChooserConfirmed = false
         consentDropdownExpanded = false
         consentDropdownExpandAtScan = 0
-        consentWholeScreenConfirmClicked = false
         consentPopupDismissAtScan = 0
         consentPopupBackSent = false
         consentUnknownPkgsTraced.clear()
@@ -1110,13 +1106,17 @@ class InputService : AccessibilityService() {
      *
      * HyperOS Android17 实测形态：应用范围是折叠下拉（"共享一个应用 ⌄"），
      * 整屏项不在当前控件树里，必须先点应用范围行展开弹出菜单再选。
+     * 实测弹窗关闭行为不稳定：同一台机有时点选项即关、有时不关。
      *
      * 状态机（每轮扫描最多一个动作，400ms 后的下一轮继续）：
-     * 1. 粘性确认选择器后，整屏项可见 → 直接点选
+     * 1. 粘性确认选择器后，整屏项可见 → 点选一次，之后绝不再点选项
+     *    （再点会命中下拉行标签把弹窗重新打开，23:10 实测导致单应用授权零帧）
      * 2. 整屏项不可见 → 点应用范围行展开下拉（失败允许隔 3 轮重试）
-     * 3. 整屏已选 → 点"下一步"
-     * 4. 选择器痕迹消失且无"下一步" → 最终确认页，放行常规逻辑
-     * 安全底线：选择器确认期间任何情况下都不放行常规确认按钮，杜绝单应用授权。
+     * 3. 整屏已选且"下一步"可点 → 点"下一步"
+     * 4. 弹出菜单仍开（"共享一个应用"节点≥2：行标签+菜单项）→
+     *    ACTION_DISMISS，无效再 GLOBAL_ACTION_BACK 一次，绝不点选项
+     * 5. 菜单确认关闭且树上存在最终确认按钮 → 放行常规逻辑
+     * 安全底线：弹窗状态不明/瞬时切窗时一律挡住不放行，杜绝单应用授权。
      */
     private fun handleProjectionChooser(root: AccessibilityNodeInfo, pkg: String): Boolean {
         val appChoiceNode = findNodeByTexts(root, projectionAppChoiceTexts)
@@ -1184,33 +1184,24 @@ class InputService : AccessibilityService() {
             return true
         }
 
-        // 阶段 3：弹出菜单残留（HyperOS 实测点完整屏项后菜单不自动关闭，
-        // rootInActiveWindow 仍是菜单窗口，"下一步"在底层对话框里取不到，
-        // 不处理会卡死到 20s TTL）。依次尝试：
-        //   a) 再点一次整屏项——部分 popup 首次点击只改选中态，二次才 dismiss
-        //   b) 对菜单根节点发 ACTION_DISMISS
-        //   c) 全局返回一次（弹出菜单优先消费返回键关闭自身，底层对话框保留）
-        if (appChoiceNode != null) {
-            if (!consentWholeScreenConfirmClicked) {
-                val wholeAgain = findNodeByTexts(root, wholeScreenChoiceTexts)
-                    ?.let { clickableSelfOrParentAny(it) }
-                if (wholeAgain != null) {
-                    consentWholeScreenConfirmClicked = true
-                    consentClicks++
-                    Log.i(logTag, "录屏选择器：二次点选整屏项以关闭弹出菜单（第 $consentClicks 次）")
-                    consentTrace("扫描#$consentScanCount 选择器二次点选整屏项关闭菜单（第 $consentClicks 次）")
-                    wholeAgain.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                    return true
-                }
-            }
+        // 阶段 3：弹出菜单是否仍开着，两个信号任一命中即判定开着：
+        //  a) 合并树里"共享一个应用"节点 ≥2（下拉行标签 + 弹出菜单项各一个）；
+        //  b) 当前树同时含单应用项与整屏项——菜单关闭后行标签只会显示二者之一，
+        //     同时出现只可能是弹出菜单（含 rootInActiveWindow 只返回弹窗子树的情况）。
+        // 菜单开着时禁止再点任何选项（二次点击行标签会重开菜单/重置选择，
+        // 23:10 实测由此带单应用范围授权零帧），只允许 DISMISS/BACK 关闭。
+        val popupOpen = countNodesByTexts(root, projectionAppChoiceTexts) >= 2 ||
+            (findNodeByTexts(root, projectionAppChoiceTexts) != null &&
+                findNodeByTexts(root, wholeScreenChoiceTexts) != null)
+        if (popupOpen) {
             if (consentScanCount - consentPopupDismissAtScan >= 2) {
                 consentPopupDismissAtScan = consentScanCount
                 val dismissed = root.performAction(AccessibilityNodeInfo.ACTION_DISMISS)
-                consentTrace("扫描#$consentScanCount 选择器残留菜单 ACTION_DISMISS 结果=$dismissed")
+                consentTrace("扫描#$consentScanCount 选择器弹出菜单仍开，ACTION_DISMISS 结果=$dismissed")
                 if (!dismissed && !consentPopupBackSent) {
                     consentPopupBackSent = true
                     Log.i(logTag, "录屏选择器：ACTION_DISMISS 无效，发一次全局返回关闭弹出菜单")
-                    consentTrace("扫描#$consentScanCount 选择器残留菜单改走 GLOBAL_ACTION_BACK")
+                    consentTrace("扫描#$consentScanCount 选择器弹出菜单改走 GLOBAL_ACTION_BACK")
                     performGlobalAction(GLOBAL_ACTION_BACK)
                 }
             }
@@ -1218,8 +1209,20 @@ class InputService : AccessibilityService() {
             return true
         }
 
-        // 选择器痕迹消失：已进入最终确认页，放行给常规逻辑点"共享屏幕/开始"
-        return false
+        // 阶段 4：菜单已关闭。只有树上确实存在"对用户可见"的最终确认按钮
+        // （共享屏幕/立即开始…）才放行常规逻辑；瞬时切窗/隐藏节点窗口一律挡住，
+        // 实测 HyperOS 会给出含隐藏"共享屏幕"节点的窗口，点击即带默认范围误授权
+        val positiveNode = findNodeByTexts(root, positiveTexts)
+        val positiveVisible = positiveNode?.let { node ->
+            node.isVisibleToUser ||
+                (clickableSelfOrParentAny(node)?.isVisibleToUser == true)
+        } == true
+        if (positiveVisible) return false
+        consentTrace(
+            "扫描#$consentScanCount 选择器菜单已关但未取到可见的最终确认按钮，" +
+                "继续阻挡等待（防止瞬时切窗/隐藏节点误授权）"
+        )
+        return true
     }
 
     /** 深度优先查找文案（text/contentDescription）与候选集合精确匹配（忽略大小写）的节点 */
@@ -1236,6 +1239,22 @@ class InputService : AccessibilityService() {
             findNodeByTexts(node.getChild(i), texts)?.let { return it }
         }
         return null
+    }
+
+    /**
+     * 统计控件树中文案命中给定词库的节点数。
+     * 用于区分 HyperOS 下拉"弹出菜单开/关"：菜单打开时"共享一个应用"同时出现在
+     * 下拉行标签和弹出菜单项里（≥2 个节点）；菜单关闭后只剩行标签（1 个）。
+     */
+    private fun countNodesByTexts(node: AccessibilityNodeInfo?, texts: Set<String>): Int {
+        node ?: return 0
+        var count = 0
+        val label = nodeLabel(node).lowercase(Locale.ROOT)
+        if (label.isNotEmpty() && texts.any { label == it.lowercase(Locale.ROOT) }) count++
+        for (i in 0 until node.childCount) {
+            count += countNodesByTexts(node.getChild(i), texts)
+        }
+        return count
     }
 
     private fun nodeLabel(node: AccessibilityNodeInfo): String =
