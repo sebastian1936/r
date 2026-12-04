@@ -333,7 +333,8 @@ class PermissionRequestTransparentActivity: Activity() {
         // 单确认框，无障碍自动点击即可重新生效。
         // 最终一次"立即开始"用户确认是系统安全边界，无法用 API 跳过；
         // 忽略本 config 仍弹选择器的 ROM，由 InputService 的
-        // hasProjectionChoice 兜底检测到后放弃自动点击，交回用户手动。
+        // handleProjectionChooser 兜底接管：自动点选整个屏幕→下一步→确认，
+        // 找不到整屏选项时放弃点击等人处理，杜绝单应用授权零帧。
         val captureIntent =
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 mediaProjectionManager.createScreenCaptureIntent(

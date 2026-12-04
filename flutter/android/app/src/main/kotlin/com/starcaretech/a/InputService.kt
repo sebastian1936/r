@@ -126,9 +126,10 @@ class InputService : AccessibilityService() {
             // "应用范围：整个屏幕"静态标签 + "开始/取消"的简化确认框
             //（该框也会出现"整个屏幕"字样，但没有"单个应用"入口）。
             // 若个别 ROM 无视 config 仍弹完整选择器，
-            // scanAndClickProjectionDialog 里的 hasProjectionChoice
-            // 检测到"单个应用/选择应用"备选入口才放弃自动点击，
-            // 交回用户手动选择，不会误点"单个应用"。
+            // scanAndClickProjectionDialog 里的 handleProjectionChooser
+            // 检测到"单个应用/选择应用"备选入口后接管：先点选"整个屏幕"，
+            // 再点"下一步"和最终确认；找不到整屏选项时宁可不点，
+            // 绝不会带着默认的单应用范围授权。
             consentPending = true
             consentSince = System.currentTimeMillis()
             // 新一轮授权：复位"见过确认框"标志，保证本轮判定不受上一轮残留污染
@@ -830,6 +831,8 @@ class InputService : AccessibilityService() {
     private var consentChoiceTraced = false
     private var consentEndTraced = false
     private var consentNoButtonTraceAt = 0L
+    // 本轮闸门是否已点过"整个屏幕"单选项（选择器只点一次，防止每轮重复点）
+    private var consentWholeScreenChosen = false
     // 关键证据：ROM 实际使用的弹窗宿主包名，每个未知包名每轮只记一次
     private val consentUnknownPkgsTraced = hashSetOf<String>()
 
@@ -915,12 +918,29 @@ class InputService : AccessibilityService() {
     // 备选入口；而 createConfigForDefaultDisplay 生效后的简化确认框也含
     // 静态标签"应用范围：整个屏幕"（实测 Android 14/15），不能仅凭
     // "整个屏幕"就判定为选择器，否则会误杀简化框的自动确认。
-    // 因此这里只放"应用范围"一侧的选项文案，命中才放弃自动点击。
+    // 因此这里只放"应用范围"一侧的选项文案，命中才进入选择器处理。
+    // HyperOS Android17 实测文案为"共享一个应用"（"一"不是"单"），
+    // 漏匹配会让自动点击带着默认的单应用范围直接确认，授权后零帧。
     private val projectionAppChoiceTexts = setOf(
         "单个应用", "指定应用", "单个应用程序", "仅单个应用",
-        "共享单个应用", "选择应用", "仅共享应用",
+        "共享单个应用", "共享一个应用", "选择应用", "选择一个应用", "仅共享应用",
         "single app", "a single app", "share a single app",
         "select an app", "choose an app", "app only"
+    )
+
+    // 选择器中"整个屏幕"一侧的单选项文案（精确匹配）。命中后先点选它，
+    // 再走"下一步/最终确认"，保证拿到的是整屏授权而不是单应用授权。
+    private val wholeScreenChoiceTexts = setOf(
+        "整个屏幕", "共享整个屏幕", "全部屏幕", "共享全部屏幕",
+        "整个显示器", "共享整个显示器", "投射整个屏幕", "整个设备屏幕",
+        "share entire screen", "entire screen", "full screen",
+        "whole screen", "your entire screen", "this screen"
+    )
+
+    // 选择器第一页的"下一步"按钮（仅在已识别选择器流程内使用，
+    // 不并入 positiveTexts，避免简化确认框上的语义误伤）
+    private val nextStepTexts = setOf(
+        "下一步", "next", "next step", "continue"
     )
 
     private val consentRescue = object : Runnable {
@@ -963,6 +983,7 @@ class InputService : AccessibilityService() {
         consentChoiceTraced = false
         consentEndTraced = false
         consentNoButtonTraceAt = 0L
+        consentWholeScreenChosen = false
         consentUnknownPkgsTraced.clear()
         consentTrace(
             "闸门已武装 sdk=${Build.VERSION.SDK_INT} " +
@@ -1026,20 +1047,14 @@ class InputService : AccessibilityService() {
             return
         }
 
-        // 两步选择器兜底（正常情况下 Android 14+ 已由
-        // createConfigForDefaultDisplay 跳过；此处只应对无视 config
-        // 仍强弹"整个屏幕/单个应用"选择器的定制 ROM）：
-        // 只有检测到"单个应用/选择应用"备选入口时才放弃，交回用户选择，
-        // 避免误进单应用模式（小米13pro/Android15 实测自动点选不可靠）。
+        // 两步选择器处理（正常情况下 Android 14+ 已由
+        // createConfigForDefaultDisplay 跳过；HyperOS Android17 实测无视
+        // config 仍强弹"共享一个应用/下一步"选择器，且默认选中单应用）：
+        // 主动点选"整个屏幕" → "下一步" → 最终确认，全程禁止带着默认的
+        // 单应用范围直接确认（单应用授权后 VirtualDisplay 零帧，等于失败）。
+        // 找不到整屏选项时宁可不点、等 TTL 交回用户，也不确认单应用。
         // 注意：简化框里的静态文案"应用范围：整个屏幕"不算选择器。
-        if (hasProjectionChoice(root)) {
-            Log.i(logTag, "检测到两步式录屏授权选择器（含单个应用入口），放弃自动点击")
-            if (!consentChoiceTraced) {
-                consentChoiceTraced = true
-                consentTrace("扫描#$consentScanCount 检测到两步式选择器（含单个应用入口），放弃自动点击 pkg=$pkg")
-            }
-            return
-        }
+        if (handleProjectionChooser(root, pkg)) return
 
         // 1) 优先按系统 AlertDialog 标准按钮 id 定位
         var target: AccessibilityNodeInfo? =
@@ -1068,19 +1083,78 @@ class InputService : AccessibilityService() {
         }
     }
 
-    /** 窗口中是否存在"单个应用"侧备选入口（两步选择器才有的文案） */
-    private fun hasProjectionChoice(node: AccessibilityNodeInfo?): Boolean {
-        node ?: return false
-        val label = nodeLabel(node).lowercase(Locale.ROOT)
-        if (label.isNotEmpty() &&
-            projectionAppChoiceTexts.any { label == it.lowercase(Locale.ROOT) }
-        ) {
+    /**
+     * 处理"整个屏幕/单个应用"两步选择器。
+     * @return true=当前窗口是选择器且本轮扫描已接管（调用方跳过常规确认按钮逻辑）；
+     *         false=不是选择器，走简化确认框的常规按钮匹配
+     *
+     * 动作顺序（每轮扫描最多一个动作，400ms 后的下一轮继续）：
+     * 1. 找到"整个屏幕"单选项且本轮还没点过 → 点选它
+     * 2. 已选整屏（或 ROM 无单选项节点）→ 点"下一步"
+     * 3. 翻页后的最终确认页不再含单应用入口 → 返回 false 交给常规逻辑点"共享屏幕/开始"
+     * 安全底线：识别为选择器但找不到整屏选项时，不点任何确认按钮，避免单应用授权。
+     */
+    private fun handleProjectionChooser(root: AccessibilityNodeInfo, pkg: String): Boolean {
+        val appChoiceNode = findNodeByTexts(root, projectionAppChoiceTexts) ?: return false
+        if (!consentChoiceTraced) {
+            consentChoiceTraced = true
+            consentTrace(
+                "扫描#$consentScanCount 检测到两步式选择器（含\"${nodeLabel(appChoiceNode)}\"），" +
+                    "接管自动点选 pkg=$pkg"
+            )
+        }
+
+        // 1. 先选"整个屏幕"（只点一次；部分 ROM 选中态 isSelected 不可靠，用标志位兜底）
+        if (!consentWholeScreenChosen) {
+            val wholeNode = findNodeByTexts(root, wholeScreenChoiceTexts)
+            val clickable = wholeNode?.let { clickableSelfOrParentAny(it) }
+            if (clickable != null) {
+                consentWholeScreenChosen = true
+                consentClicks++
+                val label = nodeLabel(wholeNode)
+                Log.i(logTag, "录屏选择器：点选\"$label\"（第 $consentClicks 次）")
+                consentTrace("扫描#$consentScanCount 选择器点选整屏项\"$label\"（第 $consentClicks 次）")
+                clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                return true
+            }
+            // 选择器确凿存在但找不到整屏项：ROM 文案未知，禁止确认单应用，等人处理
+            consentTrace(
+                "扫描#$consentScanCount 选择器未找到整屏选项，跳过本轮点击（防止单应用授权）pkg=$pkg"
+            )
             return true
         }
-        for (i in 0 until node.childCount) {
-            if (hasProjectionChoice(node.getChild(i))) return true
+
+        // 2. 整屏已选 → 点"下一步"翻到最终确认页
+        val nextNode = findNodeByTexts(root, nextStepTexts)
+        val nextClickable = nextNode?.let { clickableSelfOrParentAny(it) }
+        if (nextClickable != null) {
+            consentClicks++
+            val label = nodeLabel(nextNode)
+            Log.i(logTag, "录屏选择器：点击\"$label\"（第 $consentClicks 次）")
+            consentTrace("扫描#$consentScanCount 选择器点击\"$label\"（第 $consentClicks 次）")
+            nextClickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            return true
         }
+
+        // 3. 整屏已选但本页没有"下一步"：可能最终确认按钮就在同页，
+        //    放行给常规逻辑（positiveTexts）处理；单应用入口仍在但整屏已选，安全
         return false
+    }
+
+    /** 深度优先查找文案（text/contentDescription）与候选集合精确匹配（忽略大小写）的节点 */
+    private fun findNodeByTexts(
+        node: AccessibilityNodeInfo?,
+        texts: Set<String>
+    ): AccessibilityNodeInfo? {
+        node ?: return null
+        val label = nodeLabel(node).lowercase(Locale.ROOT)
+        if (label.isNotEmpty() && texts.any { label == it.lowercase(Locale.ROOT) }) {
+            return node
+        }
+        for (i in 0 until node.childCount) {
+            findNodeByTexts(node.getChild(i), texts)?.let { return it }
+        }
+        return null
     }
 
     private fun nodeLabel(node: AccessibilityNodeInfo): String =
@@ -1117,6 +1191,21 @@ class InputService : AccessibilityService() {
             if (n.isClickable && (cls.contains("Button") || n == node)) {
                 return n
             }
+            n = n.parent
+            depth++
+        }
+        return null
+    }
+
+    /**
+     * 选择器专用：节点自身或最近的可点击祖先即可（不限控件类型）。
+     * 单选行常是 TextView 嵌在可点击 LinearLayout/帧布局里，Button 限制会漏点。
+     */
+    private fun clickableSelfOrParentAny(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        var n: AccessibilityNodeInfo? = node
+        var depth = 0
+        while (n != null && depth < 4) {
+            if (n.isClickable) return n
             n = n.parent
             depth++
         }
