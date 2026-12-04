@@ -2264,29 +2264,41 @@ class MainService : Service() {
             val pkg = packageName
             // 单条复合脚本一次连接跑完，避免每个动作都付一次 mDNS 发现+TLS 往返。
             // 每步输出 STAGE 标记与 keyguard 状态：回收日志可定位卡在亮屏/解散/拉页哪一步。
-            // sleep 取 0.5s（toybox 支持小数）：整条链压缩到 ~2s 内，减少主控无画面等待
+            // sleep 取 0.5s（toybox 支持小数）：三段等待共 1.5s，整条链 ~2.5s，减少主控无画面等待
             val script = buildString {
                 appendLine("input keyevent KEYCODE_WAKEUP 2>/dev/null")
                 appendLine("echo STAGE_wakeup_rc=\$?")
                 appendLine("sleep 0.5")
-                // 优先系统解散接口；被 ROM 拒绝（vivo 实测 requestDismissKeyguard 同路径）
-                // 时，下面的上滑手势兜底
+                // 手段1：MENU 键是 AOSP 无密码锁屏的经典解散方式，部分 ROM 仍生效
+                appendLine("input keyevent KEYCODE_MENU 2>/dev/null")
+                appendLine("echo STAGE_menu_rc=\$?")
+                // 手段2：WMS 系统级解散接口；被 ROM 拒绝（vivo 实测 requestDismissKeyguard
+                // 同路径）时 rc 仍可能为 0，最终以 STAGE_POST_KEYGUARD 回读为准
                 appendLine("wm dismiss-keyguard 2>/dev/null")
                 appendLine("echo STAGE_dismiss_rc=\$?")
                 // 解散后回读锁屏真实状态（不同 ROM 字段名不同，grep 不到也不影响后续步骤）
                 appendLine("dumpsys window 2>/dev/null | grep -E 'mShowingLockscreen|isStatusBarKeyguard|mDreamingLockscreen|keyguardShowing' | head -4")
                 appendLine("size=\$(wm size 2>/dev/null | grep -oE '[0-9]+x[0-9]+' | tail -1)")
                 appendLine("w=\${size%x*}; h=\${size#*x}")
-                appendLine("if [ -n \"\$w\" ] && [ -n \"\$h\" ]; then input swipe \$((w/2)) \$((h*4/5)) \$((w/2)) \$((h/5)) 300 2>/dev/null; fi")
-                appendLine("echo STAGE_swipe_rc=\$?")
+                // 锁屏判定函数：只有仍锁着才继续手势，避免已解锁后上滑误触手势导航/最近任务
+                appendLine("locked() { dumpsys window 2>/dev/null | grep -qE 'mDreamingLockscreen=true|mShowingLockscreen=true|isStatusBarKeyguard=true|keyguardShowing=true'; }")
+                // 手段3：常规上滑（4/5 屏高 -> 1/5 屏高，300ms）
+                appendLine("if [ -n \"\$w\" ] && [ -n \"\$h\" ] && locked; then input swipe \$((w/2)) \$((h*4/5)) \$((w/2)) \$((h/5)) 300 2>/dev/null; fi")
+                appendLine("echo STAGE_swipe1_rc=\$?")
                 appendLine("sleep 0.5")
-                // 上滑兜底后再次回读：Kotlin 侧只解析该标记之后的内容，据此判定
-                // dismiss/手势对此 ROM 是否真的有效（HyperOS 实测 rc=0 但锁屏仍在）
+                // 手段4：HyperOS/MIUI 常要求从最底边缘起、长时长上滑，常规手势被吞时兜底
+                appendLine("if [ -n \"\$w\" ] && [ -n \"\$h\" ] && locked; then input swipe \$((w/2)) \$((h*95/100)) \$((w/2)) \$((h/10)) 500 2>/dev/null; fi")
+                appendLine("echo STAGE_swipe2_rc=\$?")
+                appendLine("sleep 0.5")
+                // 全部手段后再次回读：Kotlin 侧只解析该标记之后的内容，据此判定
+                // 各手段对此 ROM 是否真的有效（HyperOS 实测 rc=0 但锁屏仍在）
                 appendLine("echo STAGE_POST_KEYGUARD")
                 appendLine("dumpsys window 2>/dev/null | grep -E 'mShowingLockscreen|isStatusBarKeyguard|mDreamingLockscreen|keyguardShowing' | head -4")
-                // shell uid 2000 豁免 BAL；FLAG_ACTIVITY_NEW_TASK(0x10000000)
-                // 与 Service 侧 startActivity 的 flags 对齐；带自毁标记防永久挂起
-                appendLine("am start -n $pkg/.PermissionRequestTransparentActivity -a $ACT_REQUEST_MEDIA_PROJECTION --ez $EXT_BOOT_AUTO_CONSENT true --es $EXT_RECOVERY_ENTRY shell -f 0x10000000 2>&1")
+                // shell uid 2000 豁免 BAL。flags = NEW_TASK(0x10000000)
+                // | SHOW_WHEN_LOCKED(0x00800000) | TURN_SCREEN_ON(0x00200000)
+                // | DISMISS_KEYGUARD(0x00400000)：手段5，无密码锁屏下 Activity
+                // 启动即由框架解散锁屏（公开窗口标志，非隐藏 API/root）
+                appendLine("am start -n $pkg/.PermissionRequestTransparentActivity -a $ACT_REQUEST_MEDIA_PROJECTION --ez $EXT_BOOT_AUTO_CONSENT true --es $EXT_RECOVERY_ENTRY shell -f 0x10E00000 2>&1")
                 appendLine("echo RC_AM=\$?")
             }
             try {
@@ -2376,23 +2388,46 @@ class MainService : Service() {
             val script = buildString {
                 appendLine("input keyevent KEYCODE_WAKEUP 2>/dev/null")
                 appendLine("sleep 0.5")
+                // MENU 键：AOSP 无密码锁屏经典解散方式
+                appendLine("input keyevent KEYCODE_MENU 2>/dev/null")
                 // WMS 系统级解散：App API requestDismissKeyguard 被 ROM 拒绝时，
                 // shell(uid 2000) 的 wm 命令仍可解散无密码锁屏
                 appendLine("wm dismiss-keyguard 2>/dev/null")
                 appendLine("size=\$(wm size 2>/dev/null | grep -oE '[0-9]+x[0-9]+' | tail -1)")
                 appendLine("w=\${size%x*}; h=\${size#*x}")
-                appendLine("if [ -n \"\$w\" ] && [ -n \"\$h\" ]; then input swipe \$((w/2)) \$((h*4/5)) \$((w/2)) \$((h/5)) 300 2>/dev/null; fi")
+                // 仍锁着才做手势，避免已解锁后误触手势导航
+                appendLine("locked() { dumpsys window 2>/dev/null | grep -qE 'mDreamingLockscreen=true|mShowingLockscreen=true|isStatusBarKeyguard=true|keyguardShowing=true'; }")
+                appendLine("if [ -n \"\$w\" ] && [ -n \"\$h\" ] && locked; then input swipe \$((w/2)) \$((h*4/5)) \$((w/2)) \$((h/5)) 300 2>/dev/null; fi")
+                appendLine("sleep 0.5")
+                // HyperOS/MIUI 兜底：最底边缘起、长时长上滑
+                appendLine("if [ -n \"\$w\" ] && [ -n \"\$h\" ] && locked; then input swipe \$((w/2)) \$((h*95/100)) \$((w/2)) \$((h/10)) 500 2>/dev/null; fi")
+                appendLine("sleep 0.5")
+                appendLine("echo STAGE_POST_KEYGUARD")
+                appendLine("dumpsys window 2>/dev/null | grep -E 'mShowingLockscreen|isStatusBarKeyguard|mDreamingLockscreen|keyguardShowing' | head -4")
             }
             try {
                 val result = com.starcaretech.a.adb.AdbAuthManager
                     .executeShellScript(applicationContext, script)
                 if (result.connected) {
                     adbRecoverFailures = 0
-                    Log.i(logTag, "ADB shell 解散锁屏脚本已执行：${result.output.take(200)}")
-                    com.starcaretech.a.adb.AdbAuthManager.trace(
-                        applicationContext,
-                        "adb shell 解散锁屏：已执行 output=${result.output.take(200)}"
-                    )
+                    if (shellOutputSaysKeyguardLocked(result.output)) {
+                        adbDismissIneffectiveCount += 1
+                        Log.w(
+                            logTag,
+                            "ADB 解散锁屏软失败 #$adbDismissIneffectiveCount：全部手段后回读仍 locked"
+                        )
+                        com.starcaretech.a.adb.AdbAuthManager.trace(
+                            applicationContext,
+                            "adb shell 解散锁屏：无效 #$adbDismissIneffectiveCount " +
+                                "output=${result.output.take(300)}"
+                        )
+                    } else {
+                        Log.i(logTag, "ADB shell 解散锁屏脚本已执行：${result.output.take(200)}")
+                        com.starcaretech.a.adb.AdbAuthManager.trace(
+                            applicationContext,
+                            "adb shell 解散锁屏：已执行 output=${result.output.take(200)}"
+                        )
+                    }
                 } else {
                     adbRecoverFailures += 1
                     com.starcaretech.a.adb.AdbAuthManager.trace(
