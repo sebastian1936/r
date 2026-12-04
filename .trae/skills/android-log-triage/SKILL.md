@@ -45,6 +45,7 @@ remote_diag 文件内含两种格式，都要看：
 | `mp zombie 实锤于 onStop` | 系统收回路径实锤内存恢复僵尸（同 token 第 2 次恢复仍全程零帧），内存/落盘 token 已作废，配套上报 `zombie_token_invalidated_onstop` |
 | `adb recover: 解屏无效` / `adb_dismiss_ineffective` | 解散手段 rc=0 但回读 keyguard 仍 true 的软失败（只诊断不熔断，60s 节流上报） |
 | `STAGE_wakeup/menu/dismiss/swipe1/swipe2_rc`、`STAGE_POST_KEYGUARD` | shell 五手段解散链路各阶段 rc 与最终 keyguard 回读段，解析 `=true` 字段判定真实疗效 |
+| `闸门结束 reason=ttl_timeout` / `未找到可点的确认按钮` | 无障碍自动点击 20s 扫满未点中：紧接着的 `控件=[...]` 行含真实按钮文案，词库缺失时据此补 `InputService.positiveTexts`（HyperOS Android17 按钮为「共享屏幕」） |
 | `active_projection_finish`（含 entry=） | 透明页被门控挡回；entry=shell 时走 2s 激进宽限，其他入口走 6s 常规宽限 |
 | `adb recover:` | ADB shell 自动恢复链各阶段 |
 | `destroy\(\) called` | MainService.destroy() 调用（含调用栈埋点） |
@@ -198,6 +199,23 @@ remote_diag 文件内含两种格式，都要看：
 未启用的最后手段：`locksettings set-disabled true` 持久关闭滑动锁屏（改设备状态，
 需用户明确批准才可加入自动链）。
 
+### 模式 D：系统确认框文案漂移，无障碍零点击（HyperOS Android17，2026-12-04 实测，d507c3be8 修复）
+
+```
+[全链成功] shell 解散锁屏成功（回读 true->false）→ 透明页 entry=shell gate_acquired
+  → 系统录屏确认框真实弹出（dialogEverSeen=true，宿主 com.android.systemui）
+    ↓
+[词库 miss] 按钮文案是「共享屏幕」，InputService.positiveTexts 只有「立即开始/开始…」
+  → 49 次扫描、20s TTL、点击=0，闸门 ttl_timeout，透明页销毁，授权失败 resultCode=0
+    ↓
+[表征] 日志里"授权失败"但 dialogEverSeen=true 且 silentReject=false——不是系统拒弹，
+  是弹了没人点；主控反复重连（实测 9 分钟 7 次）全程无画面
+```
+
+排查要点：见 `闸门结束 reason=ttl_timeout` 行尾部 `控件=[:"标题" | *:"取消" | *:"共享屏幕"]`，
+`*` 标记可点击节点；修复只需向 positiveTexts 加精确文案（勿加静态标签如"共享整个屏幕"）。
+前置链路（僵尸作废/激进门控/解屏五手段）在本次日志中全部验证生效，问题仅在最后一环。
+
 ## 6. 修复 + 埋点建议清单
 
 每次排查必须回答的 7 个问题：
@@ -208,14 +226,14 @@ remote_diag 文件内含两种格式，都要看：
 4. **ROM 恢复代次硬上限？** 查 `mp restore:.*totalRestore=N`——vivo Android16 与 HyperOS Android17 均实测 N>=2 后的代次必僵尸；新包到阈值且零帧会在 onStop 直接作废
 5. **看门狗有没有救回来？** 查 `soft rebuild`/`STALL_REBUILD` 时间戳是否落在 ~6s/~12s、`invalidate projection` 是否在 ~18s；主控断开（isStart=false）会让看门狗提前退出，升级动作可能差几秒没走到
 6. **FSI/透明页是不是帮倒忙？** 查透明页 referrer 与生命周期时长：referrer 是本包且百毫秒级 onDestroy，随后紧跟 onTaskRemoved，即模式 B；shell 入口被挡时核对 entry=shell 与 aggressive 口径（2s 宽限）
-7. **无密码锁屏解散到底有没有效？** 按 STAGE 顺序核对各 rc，并以 `STAGE_POST_KEYGUARD` 回读段为准（rc=0 仍可能 locked）；全灭时 `解屏无效 #N` 增长，考虑 locksettings 方案前必须先取得用户批准
+7. **无密码锁屏解散到底有没有效？** 按 STAGE 顺序核对各 rc，并以 `STAGE_POST_KEYGUARD` 回读段为准（rc=0 仍可能 locked）；全灭时 `解屏无效 #N` 增长，考虑 locksettings 方案前必须先取得用户批准。**若确认框弹出却授权失败**（dialogEverSeen=true + ttl_timeout 点击=0），查闸门结束行控件树真实按钮文案，按模式 D 补 positiveTexts
 
 ## 7. 国产 ROM 已知特性
 
 | ROM | MediaProjection 行为 |
 |-----|---------------------|
 | vivo Android 16 | 锁屏 0.4s 内 onStop 收回；内存 token 恢复 2 次后硬上限（gen=3 必僵尸）；透明页 requestDismissKeyguard 20ms 级 onDismissError 被拒；FSI 锁屏上自动展开的透明页独立 task 百毫秒级被清，连带误投 onTaskRemoved（已被双判据兜住，PA2573 实测） |
-| 小米 HyperOS 4.0 / Android 17（25097RP43C yupei 平板） | 无密码滑动锁屏；锁屏即 onStop 且内存恢复同代次硬上限（totalRestore>=2 后必僵尸，与 vivo 同构）；wm dismiss-keyguard/单上滑 rc=0 但回读 mDreamingLockscreen 仍 true；旧 10s 门控会挡死 shell 透明页导致官方解散 API 从未执行（2s 激进宽限后待测）；上滑清理最近任务时系统补发 onTaskRemoved（SwipeUpClean，双判据不命中→confirmed 属正确） |
+| 小米 HyperOS 4.0 / Android 17（25097RP43C yupei 平板） | 无密码滑动锁屏；锁屏即 onStop 且内存恢复同代次硬上限（totalRestore>=2 后必僵尸，与 vivo 同构，onStop 作废已验证生效）；wm dismiss-keyguard/MENU 无效但双上滑（300ms+屏底 500ms）可解散，回读 true→false 已验证；录屏确认框宿主 com.android.systemui，**按钮文案「共享屏幕」**（旧词库 miss 致无障碍零点击，d507c3be8 已补）；上滑清理最近任务时系统补发 onTaskRemoved（SwipeUpClean，双判据不命中→confirmed 属正确） |
 | OPPO ColorOS | mDNS `_adb-tls-connect` 不广播 |
 | 小米 MIUI（旧版参考） | 锁屏后短时间收回；手势解散常要求屏底边缘起、长时长上滑 |
 | 通用 | PermissionRequestTransparentActivity 独立 task（taskAffinity=""），finish 可能触发 ROM task 清理 side effect；排查任何"服务莫名销毁"都先核对 onTaskRemoved 判据快照，再考虑其他销毁路径；shell 命令 rc=0 不等于生效，解散类操作必须回读 keyguard 字段定性 |
