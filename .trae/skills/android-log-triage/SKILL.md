@@ -41,7 +41,11 @@ remote_diag 文件内含两种格式，都要看：
 | `capture: frames=` | 帧到达事件 |
 | `MediaProjection.*onStop` / `projection invalid` | 系统收回 MediaProjection |
 | `soft rebuild` / `STALL_REBUILD` | 看门狗软重建 |
-| `hasUsableProjection: 僵尸判定` | 主动僵尸判定（新增埋点） |
+| `hasUsableProjection: 僵尸判定` | 主动僵尸判定（含 `aggressive=true/false` 标识门控口径） |
+| `mp zombie 实锤于 onStop` | 系统收回路径实锤内存恢复僵尸（同 token 第 2 次恢复仍全程零帧），内存/落盘 token 已作废，配套上报 `zombie_token_invalidated_onstop` |
+| `adb recover: 解屏无效` / `adb_dismiss_ineffective` | 解散手段 rc=0 但回读 keyguard 仍 true 的软失败（只诊断不熔断，60s 节流上报） |
+| `STAGE_wakeup/menu/dismiss/swipe1/swipe2_rc`、`STAGE_POST_KEYGUARD` | shell 五手段解散链路各阶段 rc 与最终 keyguard 回读段，解析 `=true` 字段判定真实疗效 |
+| `active_projection_finish`（含 entry=） | 透明页被门控挡回；entry=shell 时走 2s 激进宽限，其他入口走 6s 常规宽限 |
 | `adb recover:` | ADB shell 自动恢复链各阶段 |
 | `destroy\(\) called` | MainService.destroy() 调用（含调用栈埋点） |
 | `destroy\(\) skipped` | 幂等守卫拦截的重复 destroy（serviceDestroyed 已置位） |
@@ -50,12 +54,13 @@ remote_diag 文件内含两种格式，都要看：
 | `录屏透明页：onCreate referrer=` | 透明页拉起来源审计：`com.android.shell`=ADB 链，`com.starcaretech.a`=App 自身 FSI/通知 |
 | `MAIN-THREAD-ANCHOR` | 主线程卡死诊断 |
 
-**关键时间差指标**：
+**关键时间差指标**（9d18b8321 起的新参数，旧包为括号内旧值）：
 
-- `onCaptureStarted → 首帧到达`：正常 1-2s；>10s 是恢复慢或僵尸
+- `onCaptureStarted → 首帧到达`：正常 1-2s；>6s（旧 10s）是恢复慢或僵尸
 - `projection onStop lived=`：系统收回前会话存活时长；<30s 属短命失效
-- `onStop → promptProjectionRecovery → adb recover am start`：shell 链总耗时（通常 2-5s）
-- `restore 成功 → adb recover 竞争窗口跳过`：竞争窗口是否生效
+- `onStop → promptProjectionRecovery → adb recover am start`：shell 链总耗时约 2.5s（旧 2-5s；三段 sleep 各 0.5s）
+- 看门狗升级链时间锚点：软重建 #1 ≈6s（旧 9s）、#2 ≈12s（旧 17s）、`invalidate projection` ≈18s（旧 27s）；实际以日志时间戳为准
+- `restore 成功 → adb recover 竞争窗口跳过`：竞争窗口 3s（旧 5s），查跳过是否生效
 - `透明页 onCreate → onTaskRemoved`：百毫秒级 = ROM 清理独立 task 的副作用（实测 vivo 128ms）；用户真划任务不会有透明页紧邻前置事件
 - 两次 `stopService from jvm` 间隔：<10ms = 同一路径双重调用致命故障
 
@@ -81,25 +86,45 @@ remote_diag 文件内含两种格式，都要看：
 
 路径：`flutter/android/app/src/main/kotlin/com/starcaretech/a/MainService.kt`
 
-| 函数 | 行号（约） | 职责 |
-|------|-----------|------|
-| `onTaskRemoved()` | 1507 | 先过副作用判据，确认真用户划任务才 destroy；副作用只记日志 |
-| `classifyTaskRemovedSideEffect()` | 1537 | 判据1 getAppTasks 主 task 存活；判据2 锁屏中+透明页 45s 内活动；输出判据快照埋点 |
-| `destroy()` | 2586 | 入口 `serviceDestroyed` 幂等守卫（重复调用直接早退）→ FFI.stopService() 全程一次 |
-| `tryRestoreMediaProjection()` | 1561 | 静默恢复：内存 token → 落盘缓存 |
-| `applyProjection()` | ~1620 | getMediaProjection → 建立会话 |
-| `startCapture()` | ~1850 | beginAwaitingFrames → 帧看门狗启动 |
-| `onProjectionInvalid()` | 1718 | 系统收回回调 → stopCapture + promptRecovery |
-| `promptProjectionRecovery()` | ~1900 | 恢复引导：前台弹框 / 后台通知 / ADB shell |
-| `tryAdbShellAutoRecovery()` | 2002 | ADB shell 无人值守自动恢复（含竞争窗口门控） |
-| `hasUsableProjection()` | 1963 | 健康会话判定（含 startCapture 零帧僵尸检测） |
-| companion `noteTransparentActivityCreate()` | ~528 | 透明页 onCreate 打点 `lastTransparentActivityElapsedMs`，供判据2 使用 |
-| 看门狗自愈链 | ~980 | 帧停滞 → 软重建 #1 → 软重建 #2 → 作废 token |
+行号随提交漂移，以符号名 grep 为准：
+
+| 函数/符号 | 职责 |
+|------|------|
+| `onTaskRemoved()` / `classifyTaskRemovedSideEffect()` | 先过副作用判据（判据1 主 task 存活；判据2 锁屏中+透明页 45s 内活动），确认真用户划任务才 destroy；副作用只记 `onTaskRemoved ignored` |
+| `destroy()` | 入口 `serviceDestroyed` 幂等守卫（重复进入打 `destroy() skipped`）→ FFI.stopService() 全程一次 |
+| `tryRestoreMediaProjection()` | 静默恢复：内存 token → 落盘兜底；`memoryRestoreTotalCount` 按 token 计数，新鲜授权成功清零 |
+| `applyProjection()` | getMediaProjection → 建立会话（gen/origin 埋点） |
+| `startCapture()` / `beginAwaitingFrames()` | beginAwaitingFrames → 帧看门狗启动（追加 2s 提前巡检） |
+| `onProjectionInvalid()` | 系统收回回调 → stopCapture + promptRecovery；**9d18b8321 起含 onStop 僵尸作废**：origin=mem && !healthy && totalRestore>=2 时清内存/落盘 token |
+| `promptProjectionRecovery()` | 恢复引导：前台弹框 / 后台通知 / ADB shell |
+| `tryAdbShellAutoRecovery()` | ADB 无人值守恢复（12s 节流、3s 竞争窗口、3 次失败熔断 10min 探活、五手段解散脚本） |
+| `requestAdbDismissKeyguard()` | 透明页 onDismissError/Cancelled 时的纯 shell 解散（不 am start，焦点回调自然续框） |
+| `hasUsableProjection(aggressiveGrace)` | 健康会话判定；aggressive=true 时宽限 2s（shell 入口），默认 6s |
+| companion `hasActiveProjectionForShellEntry()` | shell 专用激进门控，透明页 entry=shell 时调用 |
+| `shellOutputSaysKeyguardLocked()` | 解析 STAGE_POST_KEYGUARD 后回读段，任一字段 =true 判解屏软失败；字段缺失不误判 |
+| companion `noteTransparentActivityCreate()` | 透明页 onCreate 打点，供 onTaskRemoved 判据2 使用 |
+| 看门狗自愈链 `checkFrameStall` | 帧停滞 → 软重建 #1(~6s) → #2(~12s) → 作废 token + reauth(~18s) |
+
+关键常量（顶层 const，grep 常量名取当前值；9d18b8321 调整后）：
+
+| 常量 | 值 | 含义 |
+|------|----|------|
+| `FRAME_WATCHDOG_INTERVAL_MS` | 2000 | 看门狗 tick（旧 3000） |
+| `FRAME_STALL_GRACE_MS` / `FRAME_STALL_THRESHOLD_MS` | 5000 / 4000 | 采集重建宽限 / 无帧阈值（旧 8000/6000） |
+| `STALL_REBUILD_WINDOW_MS` / `STALL_REBUILD_MAX` | 30000 / 2 | 软重建窗口与上限（旧窗口 60000） |
+| `PROJECTION_UNVERIFIED_GRACE_MS` | 6000 | 常规门控未验证宽限（旧 10000） |
+| `SHELL_ENTRY_UNVERIFIED_GRACE_MS` | 2000 | shell 入口激进宽限（新增） |
+| `MEM_RESTORE_ZOMBIE_THRESHOLD` | 2 | onStop 僵尸作废的内存恢复次数阈值（新增） |
+| `ADB_RECOVER_THROTTLE_MS` | 12000 | ADB 发起节流（旧 30000） |
+| `RESTORE_RACE_WINDOW_MS` | 3000 | restore/shell 竞争窗口（旧 5000） |
+| `PROJECTION_REQUEST_TIMEOUT_MS` | 30000 | 授权闸门兜底（旧 45000） |
+| `SCREEN_WAKE_ON_CONNECT_MS` | 20000 | 连入亮屏持锁（旧 30000） |
 
 路径：`flutter/android/app/src/main/kotlin/com/starcaretech/a/PermissionRequestTransparentActivity.kt`
 
-- `onCreate` 最早处调 `MainService.noteTransparentActivityCreate()`——必须在 `hasActiveProjection` 提前 finish 之前，秒退路径才采得到打点
-- `onCreate` → `active_projection_finish` 分支：`hasActiveProjection()` 挡掉已有的 MediaProjection——但 `hasActiveProjection` 内部已调 `hasUsableProjection`，宽限外零帧的会话不再挡
+- `onCreate` 最早处调 `MainService.noteTransparentActivityCreate()`——必须在门控提前 finish 之前，秒退路径才采得到打点
+- `onCreate` 门控分支按 entry 分流：`entry=shell` 走 `hasActiveProjectionForShellEntry()`（2s 激进宽限），其余走 `hasActiveProjection()`（6s）；挡回日志带 entry 字段
+- 无密码锁屏（`!isDeviceSecureLocked` 且 isKeyguardLocked）先走官方 `requestDismissKeyguard`，onDismissError/Cancelled 转 `requestAdbDismissKeyguardExternal()` shell 兜底；有安全锁屏绝不进此分支
 - Manifest 中该页 `taskAffinity=""` + `excludeFromRecents` + `singleTask`：独立 task 是 onTaskRemoved 副作用的结构根因，改任务亲和性前必须重读其注释
 
 ## 5. 根因链条分析框架
@@ -115,11 +140,15 @@ remote_diag 文件内含两种格式，都要看：
     ↓
 [僵尸判定] getMediaProjection 返回非 null 对象但不供帧（ROM 硬上限）
     ↓
-[看门狗] 26s 自愈链（宽限 8s + 阈值 6s + 软重建 × 2 + 作废）
+[看门狗] 18s 自愈链（9d18b8321 前为 26s：宽限 5s + 阈值 4s + 软重建 ×2 + 作废）
     ↓
-[竞争窗口] onProjectionInvalid 提交 ADB shell（~3s 跑完），但 restore 先完成
-    → shell 链被 PermissionRequestTransparentActivity 的 active_projection 挡掉
-    （但现在 hasUsableProjection 僵尸判定已修复此漏洞）
+[两道门控兜底]
+  ① shell 入口透明页 2s 激进宽限：restore 僵尸超 2s 即放行重授权（健康会话仍保护）
+  ② onStop 僵尸作废：origin=mem 且 totalRestore>=2 且全程零帧 → 立即清内存/落盘 token，
+     下轮不再复用必然僵尸的对象（日志 `mp zombie 实锤于 onStop`）
+    ↓
+[竞争窗口] onProjectionInvalid 提交 ADB shell（~2.5s 跑完），restore 先完成时
+  3s 窗口内跳过 shell；看门狗判僵尸后再发起，不再被门控长期挡死
 ```
 
 ### 模式 B：FSI 独立 task 清理 → onTaskRemoved 误杀（vivo Android16 实测，2026-12-03）
@@ -145,22 +174,48 @@ remote_diag 文件内含两种格式，都要看：
 2. `destroy()` 入口幂等守卫，重复进入打 `destroy() skipped`，FFI.stopService 保证全程一次。
 验证新包时若仍掉线，先查 `onTaskRemoved 判据快照` 的实际字段——大概率是新 ROM 行为使两条判据都未命中，按快照字段调窗口/加判据，而不是回退保护逻辑。
 
+### 模式 C：无密码锁屏 shell 解散无效 + 门控挡死透明页（HyperOS Android17 小米平板 25097RP43C，2026-12-04）
+
+```
+[锁屏收回] 无密码（滑动）锁屏，MediaProjection 锁屏即 onStop，内存 restore 出僵尸代次
+    ↓
+[shell 解散无效] wm dismiss-keyguard 与单上滑 rc=0，但 STAGE_POST_KEYGUARD 回读
+  mDreamingLockscreen 仍 true——rc 不代表疗效，必须回读定性
+    ↓
+[旧门控挡死] shell am start 的透明页到达时 restore 会话才 3s 龄，落在旧 10s 宽限内
+  → active_projection_finish，官方 requestDismissKeyguard 分支从未执行
+  （注意：vivo 拒绝过该 API ≠ HyperOS 也拒绝，没跑过就不能下结论）
+    ↓
+[结局] 主控 ~42s 无画面后断开；解锁后靠用户手动重授权恢复
+```
+
+修复（8caa7c223/9d18b8321，已落地）：
+1. shell 入口 2s 激进宽限，透明页能跑到无密码解散分支（官方 API 优先）；
+2. shell 解散五手段按序兜底：KEYCODE_MENU → wm dismiss-keyguard → 常规上滑 →
+   屏底 95% 起 500ms 长上滑（locked() 回读为真才滑，防误触）→ am start 带
+   SHOW_WHEN_LOCKED|TURN_SCREEN_ON|DISMISS_KEYGUARD（flags 0x10E00000）；
+3. 全程 STAGE 标记 + STAGE_POST_KEYGUARD 回读，软失败刷 `adb recover: 解屏无效 #N`。
+未启用的最后手段：`locksettings set-disabled true` 持久关闭滑动锁屏（改设备状态，
+需用户明确批准才可加入自动链）。
+
 ## 6. 修复 + 埋点建议清单
 
-每次排查必须回答的 6 个问题：
+每次排查必须回答的 7 个问题：
 
 1. **谁杀了 App？** 查 `destroy() called from_stack=` 调用栈，确认是 onTaskRemoved / MainActivity stop_service / onDestroy / 其他路径；若有 `onTaskRemoved 判据快照`，逐条核对 mainTaskAlive、locked、sinceTransparent，确认判据结论是否正确——误判方向有两种：副作用被当用户操作（漏判，会掉线）、用户真划任务被忽略（错判，停不了服）
-2. **restore 后是不是僵尸？** 查 `startCapture` 后有没有首帧（`capture: frames=1`）
-3. **竞争窗口有没有生效？** 查 `adb recover: 竞争窗口跳过` 关键词
-4. **vivo ROM 硬上限？** 查 `mp restore:.*totalRestore=N` 计数——N>=3 后是否必僵尸
-5. **看门狗有没有救回来？** 查 `soft rebuild` 和 `STALL_REBUILD` 日志
-6. **FSI/透明页是不是帮倒忙？** 查透明页 referrer 与生命周期时长：referrer 是本包且百毫秒级 onDestroy，随后紧跟 onTaskRemoved，即模式 B；同时确认 ADB 节流（30s）是否造成 shell 链空档
+2. **restore 后是不是僵尸？** 查 `startCapture` 后有没有首帧（`capture: frames=1`）；onStop 时若出现 `mp zombie 实锤于 onStop` 说明 token 已作废，后续不应再出现同 token 的内存 restore
+3. **竞争窗口有没有生效？** 查 `adb recover: 竞争窗口跳过` 关键词（窗口 3s）
+4. **ROM 恢复代次硬上限？** 查 `mp restore:.*totalRestore=N`——vivo Android16 与 HyperOS Android17 均实测 N>=2 后的代次必僵尸；新包到阈值且零帧会在 onStop 直接作废
+5. **看门狗有没有救回来？** 查 `soft rebuild`/`STALL_REBUILD` 时间戳是否落在 ~6s/~12s、`invalidate projection` 是否在 ~18s；主控断开（isStart=false）会让看门狗提前退出，升级动作可能差几秒没走到
+6. **FSI/透明页是不是帮倒忙？** 查透明页 referrer 与生命周期时长：referrer 是本包且百毫秒级 onDestroy，随后紧跟 onTaskRemoved，即模式 B；shell 入口被挡时核对 entry=shell 与 aggressive 口径（2s 宽限）
+7. **无密码锁屏解散到底有没有效？** 按 STAGE 顺序核对各 rc，并以 `STAGE_POST_KEYGUARD` 回读段为准（rc=0 仍可能 locked）；全灭时 `解屏无效 #N` 增长，考虑 locksettings 方案前必须先取得用户批准
 
 ## 7. 国产 ROM 已知特性
 
 | ROM | MediaProjection 行为 |
 |-----|---------------------|
-| vivo Android 16 | 锁屏 0.4s 内 onStop 收回；内存 token 恢复 2 次后硬上限（gen=3 必僵尸）；透明页 requestDismissKeyguard 被拒绝；FSI 锁屏上自动展开的透明页独立 task 百毫秒级被清，连带误投 onTaskRemoved（已被双判据兜住，PA2573 实测） |
+| vivo Android 16 | 锁屏 0.4s 内 onStop 收回；内存 token 恢复 2 次后硬上限（gen=3 必僵尸）；透明页 requestDismissKeyguard 20ms 级 onDismissError 被拒；FSI 锁屏上自动展开的透明页独立 task 百毫秒级被清，连带误投 onTaskRemoved（已被双判据兜住，PA2573 实测） |
+| 小米 HyperOS 4.0 / Android 17（25097RP43C yupei 平板） | 无密码滑动锁屏；锁屏即 onStop 且内存恢复同代次硬上限（totalRestore>=2 后必僵尸，与 vivo 同构）；wm dismiss-keyguard/单上滑 rc=0 但回读 mDreamingLockscreen 仍 true；旧 10s 门控会挡死 shell 透明页导致官方解散 API 从未执行（2s 激进宽限后待测）；上滑清理最近任务时系统补发 onTaskRemoved（SwipeUpClean，双判据不命中→confirmed 属正确） |
 | OPPO ColorOS | mDNS `_adb-tls-connect` 不广播 |
-| 小米 MIUI | 锁屏后短时间收回 |
-| 通用 | PermissionRequestTransparentActivity 独立 task（taskAffinity=""），finish 可能触发 ROM task 清理 side effect；排查任何"服务莫名销毁"都先核对 onTaskRemoved 判据快照，再考虑其他销毁路径 |
+| 小米 MIUI（旧版参考） | 锁屏后短时间收回；手势解散常要求屏底边缘起、长时长上滑 |
+| 通用 | PermissionRequestTransparentActivity 独立 task（taskAffinity=""），finish 可能触发 ROM task 清理 side effect；排查任何"服务莫名销毁"都先核对 onTaskRemoved 判据快照，再考虑其他销毁路径；shell 命令 rc=0 不等于生效，解散类操作必须回读 keyguard 字段定性 |
