@@ -2,12 +2,13 @@
 //
 // 心跳拉到 probe_tasks 后入队（容量 32），独立工作线程内 current-thread 运行时
 // 并发执行，信号量限流 PROBE_CONCURRENCY=10：满员后 supervisor 停 drain 形成背压，
-// 队列满则入队端丢弃并告警，由服务端 TTL 兜底。三种探测全部单次化、失败不重试：
+// 队列满则入队端丢弃并告警，由服务端 TTL 兜底。tcp/http 单次化、失败不重试；
+// ping 为 4 包背靠背采样（测量手段而非重试），以丢包率表达质量、仅全丢才判超时：
 //   - ping：仅 Windows，进程内 IcmpSendEcho（iphlpapi，普通用户权限，无子进程无窗口），
 //     阻塞调用放 spawn_blocking；非 Windows 平台返回 unsupported
 //   - tcp：tokio TcpStream，单次连接 2s 超时，失败即返回
 //   - http：专用 reqwest client，硬超时 5s，不重试、不下载 body、最多 3 跳转
-// 各阶段超时：DNS 2s / Ping 兜底 5s / TCP 连接 2s / HTTP 整体 5s。
+// 各阶段超时：DNS 2s / Ping 单包 1s（兜底 5s）/ TCP 连接 2s / HTTP 整体 5s。
 // 结果经 post_request 单次上报 /api/probe/report，带 X-Probe-Token，失败丢弃由服务端 TTL 收口。
 
 use std::{
@@ -250,7 +251,8 @@ async fn probe_ping(task: &ProbeTask) -> (String, String, Value) {
             base_result(task, skipped_dns("invalid_target")),
         );
     }
-    // 单次化：服务端 defaultExtra 下发 count=1；默认值同步为 1 防御老服务端。
+    // 多包采样：服务端 defaultExtra 下发 count=4（背靠背串行、无 1s 间隔），
+    // 以丢包率表达链路质量、仅全丢才判超时；默认值保留 1 防御老服务端不下发 extra。
     let count = clamp_usize(extra_u64(task, "count", 1), 1, 10);
     let (ips, dns) = resolve_host_ips(host).await;
     let v4 = match ips.iter().find_map(|ip| match ip {
@@ -405,8 +407,10 @@ mod icmp_win {
         IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho, ICMP_ECHO_REPLY,
     };
 
-    /// 单包 echo 超时，与旧 ping.exe `-w 2000` 口径一致（毫秒）
-    const ECHO_TIMEOUT_MS: u32 = 2000;
+    /// 单包 echo 超时（毫秒）。服务端下发 count=4 背靠背连发，取 1s 而非旧版
+    /// 2s：国内公网目标 1s 无回包即可视为该跳丢失，4 包全丢最坏 4s 完整跑完，
+    /// 不会被外层 PING_TIMEOUT(5s) 硬切而拿不到确定的丢包结论。
+    const ECHO_TIMEOUT_MS: u32 = 1000;
     const REQUEST_DATA: &[u8] = b"rustdesk-probe-ping";
     /// 回包缓冲余量：ICMP_ECHO_REPLY 结构 + 请求数据 + IP 头余量
     const REPLY_MARGIN: usize = 16;
