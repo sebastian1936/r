@@ -28,7 +28,7 @@ use std::time::Duration;
 use hbb_common::{log, tokio};
 use serde_json::{json, Value};
 
-use crate::hbbs_http::{probe::ProbeTask, sync::api_server_base};
+use crate::hbbs_http::{probe::ProbeTask, sync::probe_heartbeat_url};
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(3);
 
@@ -129,8 +129,10 @@ struct TickResult {
 /// 单拍心跳。串行循环天然防请求堆积：上一拍未返回（post_request 内部 12s
 /// 超时兜底）不会进入下一拍，弱网下自动降频而非叠加请求。
 async fn tick_once() -> TickResult {
-    let base = api_server_base();
-    if base.is_empty() {
+    // 探测站地址与心跳路径统一由 sync 解析：COS 配了 probe-api-server 走
+    // 独立探测站 /api/probe/heartbeat，否则回退业务站 /api/heartbeat。
+    let url = probe_heartbeat_url();
+    if url.is_empty() {
         return TickResult {
             kind: TickKind::Skip,
             summary: "skip empty-base".to_owned(),
@@ -156,7 +158,6 @@ async fn tick_once() -> TickResult {
         "os": std::env::consts::OS,
     })
     .to_string();
-    let url = format!("{}/api/heartbeat", base);
     match crate::post_request(url, body, "").await {
         Err(e) => TickResult {
             kind: TickKind::Fail,

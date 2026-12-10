@@ -759,7 +759,9 @@ async fn probe_http(task: &ProbeTask) -> (String, String, Value) {
 /// 单次上报：失败立即丢弃，不做退避重试——探测已全面短超时化，重试只会放大
 /// 任务尾延迟，未上报的槽位由服务端 TTL（90s）收口为 expired。
 async fn report_once(body: &str) {
-    let base = crate::hbbs_http::sync::api_server_base();
+    // 探测上报随探测心跳同走独立探测站（probe-api-server 显式配置时），
+    // 未配置则回退业务 API；路径 /api/probe/report 两台机器同构。
+    let base = crate::hbbs_http::sync::probe_api_base();
     if base.is_empty() {
         log::warn!("probe report skipped: api server base empty");
         return;

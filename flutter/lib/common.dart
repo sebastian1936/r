@@ -56,6 +56,10 @@ const bool kUseHttpApi = bool.fromEnvironment('USE_HTTP', defaultValue: false);
 // 见 utils/endpoints.dart；USE_HTTP 测试包在其内部强制改写为 http:41111。
 String get apiBase => EndpointStore.apiBase;
 
+// 探测心跳完整 URL：COS 配了独立探测站（probe_api）走 /api/probe/heartbeat，
+// 未配置则回退业务站老通道 /api/heartbeat，解析规则全部收敛在 EndpointStore。
+String get probeHeartbeatUrl => EndpointStore.probeHeartbeatUrl;
+
 // 线路（节点）配置订阅地址：cos 地址 http/https 均可访问。
 // 正式包走 https（防路径篡改），Win7(http 测试包) 走 http，
 // 避免老系统 TLS 无法建立 https 连接导致拉不到线路。

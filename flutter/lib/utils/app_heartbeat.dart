@@ -126,7 +126,7 @@ class AppHeartbeat {
             'os': os,
           });
           final resp = await post(
-            Uri.parse('$base/api/heartbeat'),
+            Uri.parse(probeHeartbeatUrl),
             body: body,
           ).timeout(_requestTimeout);
           if (resp.statusCode != 200) {

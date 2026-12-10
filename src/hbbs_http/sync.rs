@@ -305,6 +305,48 @@ pub(crate) fn api_server_base() -> String {
     url
 }
 
+/// 探测专用 API 基址。option `probe-api-server` 由 Flutter 侧 EndpointStore
+/// 从 COS 线路文件（section 的 probe_api 字段）对齐写入，经 IPC 同步到
+/// --server 常驻进程：显式指向独立探测站时，探测心跳/结果上报与业务 API
+/// 物理分离；option 为空、或值非法/指向官方公共服务时回退 [api_server_base]，
+/// 单机部署与未升级 COS 配置的行为与历史版本完全一致。
+pub(crate) fn probe_api_base() -> String {
+    resolve_probe_api_base(
+        Config::get_option("probe-api-server").as_str(),
+        api_server_base().as_str(),
+    )
+}
+
+/// 纯函数拆分：显式探测基址的校验与回退逻辑，不碰 Config 便于单测。
+fn resolve_probe_api_base(explicit: &str, fallback: &str) -> String {
+    if explicit.is_empty() {
+        return fallback.to_owned();
+    }
+    let url = crate::common::get_api_server(explicit.to_owned(), String::new());
+    if url.is_empty() || crate::is_public(&url) {
+        fallback.to_owned()
+    } else {
+        url
+    }
+}
+
+/// 探测心跳完整 URL。独立探测站的边界 nginx 只放行 /api/probe/* 前缀，
+/// 故显式配置探测站时走专用 /api/probe/heartbeat；回退业务站时保持
+/// /api/heartbeat 老通道（桌面客户端历史路径，服务端永久保留）。
+/// 基址不可用时返回空串，调用方按 skip 处理。
+pub(crate) fn probe_heartbeat_url() -> String {
+    let base = probe_api_base();
+    if base.is_empty() {
+        return String::new();
+    }
+    let path = if Config::get_option("probe-api-server").is_empty() {
+        "/api/heartbeat"
+    } else {
+        "/api/probe/heartbeat"
+    };
+    format!("{base}{path}")
+}
+
 fn handle_config_options(config_options: HashMap<String, String>) {
     let mut options = Config::get_options();
     config_options
@@ -324,4 +366,53 @@ fn handle_config_options(config_options: HashMap<String, String>) {
 #[cfg(not(any(target_os = "ios")))]
 pub fn is_pro() -> bool {
     PRO.lock().unwrap().clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_probe_api_base;
+
+    /// 未配置探测站（老 COS 文件/单机部署）：原样回退业务基址，
+    /// 这是"零配置行为不变"承诺的核心断言。
+    #[test]
+    fn test_probe_base_falls_back_when_unconfigured() {
+        assert_eq!(
+            resolve_probe_api_base("", "https://api.example.com:41112"),
+            "https://api.example.com:41112"
+        );
+        // 业务基址本身也为空时，回退结果同样为空（调用方按 skip 处理）。
+        assert_eq!(resolve_probe_api_base("", ""), "");
+    }
+
+    /// 显式配置独立探测站：探测基址切到显式值，与业务基址彻底分离。
+    #[test]
+    fn test_probe_base_uses_explicit_probe_station() {
+        assert_eq!(
+            resolve_probe_api_base(
+                "https://probe.example.com",
+                "https://api.example.com:41112"
+            ),
+            "https://probe.example.com"
+        );
+    }
+
+    /// get_api_server 统一做尾斜杠裁剪，显式值带斜杠也不会拼出双斜杠 URL。
+    #[test]
+    fn test_probe_base_trims_trailing_slash() {
+        assert_eq!(
+            resolve_probe_api_base("https://probe.example.com/", "https://api.example.com"),
+            "https://probe.example.com"
+        );
+    }
+
+    /// 显式值为空白以外的非法内容导致解析为空时，必须回退而非吐出空串，
+    /// 保证探测链路在配置异常时仍尽量可用。
+    #[test]
+    fn test_probe_base_falls_back_when_explicit_unresolvable() {
+        // 纯斜杠经裁剪后为空串 -> 回退业务基址。
+        assert_eq!(
+            resolve_probe_api_base("/", "https://api.example.com:41112"),
+            "https://api.example.com:41112"
+        );
+    }
 }

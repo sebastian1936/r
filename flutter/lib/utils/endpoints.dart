@@ -81,6 +81,12 @@ class EndpointInfo {
   final String relay;
   final String api;
 
+  /// 网络探测专用 API 基址（COS 可选字段，老文件缺省为空串）。
+  /// 非空时探测心跳走 /api/probe/heartbeat、结果上报走 /api/probe/report，
+  /// 全部打到独立探测站，与业务 API 物理隔离；为空时探测流量回退 [api]
+  /// （心跳保持历史 /api/heartbeat），单机部署行为与旧版本完全一致。
+  final String probeApi;
+
   /// RustDesk server 公钥
   final String key;
 
@@ -88,6 +94,7 @@ class EndpointInfo {
     required this.id,
     required this.relay,
     required this.api,
+    this.probeApi = '',
     required this.key,
   });
 
@@ -126,6 +133,9 @@ class EndpointsConfig {
           id: (raw['id'] ?? '').toString().trim(),
           relay: (raw['relay'] ?? '').toString().trim(),
           api: (raw['api'] ?? '').toString().trim(),
+          // 可选字段：老 COS 文件/旧缓存没有 probe_api 时得到空串，
+          // 探测流量回退业务 api，valid 判定不依赖本字段。
+          probeApi: (raw['probe_api'] ?? '').toString().trim(),
           key: (raw['key'] ?? '').toString().trim(),
         );
       }
@@ -321,6 +331,30 @@ class EndpointStore {
     return HttpFallback.resolve(url);
   }
 
+  /// 当前 section 是否显式配置了独立探测站（决定心跳路径，见下）。
+  static bool get probeApiConfigured =>
+      current.section(officialMode).probeApi.isNotEmpty;
+
+  /// 探测 API 基址：显式探测站优先（与业务 API 同口径走 http 回退改写），
+  /// 未配置时回退 [apiBase]——老 COS 文件、单机部署零变化。
+  static String get probeApiBase {
+    final probe = current.section(officialMode).probeApi;
+    if (probe.isEmpty) return apiBase;
+    if (kUseHttpApi) {
+      return probe
+          .replaceFirst('https://', 'http://')
+          .replaceFirst(':41112', ':41111');
+    }
+    return HttpFallback.resolve(probe);
+  }
+
+  /// 探测心跳完整 URL。独立探测站边界 nginx 只暴露 /api/probe/* 前缀，
+  /// 显式配置时走专用 /api/probe/heartbeat；回退业务站时保持历史
+  /// /api/heartbeat，老服务端与未拆分部署完全无感。
+  static String get probeHeartbeatUrl => probeApiConfigured
+      ? '${probeApiBase}/api/probe/heartbeat'
+      : '${probeApiBase}/api/heartbeat';
+
   static Future<File> _cacheFile() async {
     final dir = await getApplicationSupportDirectory();
     return File('${dir.path}${Platform.pathSeparator}$_fileName');
@@ -377,6 +411,9 @@ class EndpointStore {
     await _setIfChanged('relay-server', ep.relay);
     // api-server 同步走 http 回退改写：旧系统 Rust 侧(reqwest)也不得碰 https。
     await _setIfChanged('api-server', HttpFallback.resolve(ep.api));
+    // 探测专用基址：空串也要对齐（COS 下线独立探测站时需清掉本机旧值）。
+    // 该 option 不参与信令连接，Rust 侧无 mediator 重启监听者，写入零副作用。
+    await _setIfChanged('probe-api-server', HttpFallback.resolve(ep.probeApi));
     await _setIfChanged('key', ep.key);
     // 未设置过模式时默认混淆，默认值以诊断日志留证。
     final mode = bind.mainGetOptionSync(key: kTrafficObfuscateOption);
@@ -410,6 +447,10 @@ class EndpointStore {
       apiServer: ep.api,
       key: ep.key,
     );
+    // probe-api-server 不属信令四件套、不触发 mediator 重启，批量外补写
+    // 即可；两段 section 各自的探测基址随模式切换同步生效。
+    await _setIfChanged(
+        'probe-api-server', HttpFallback.resolve(ep.probeApi));
   }
 
   /// 启动低频保底 COS 同步（每 [syncInterval] 一次）。随主 isolate 存活：
@@ -516,19 +557,22 @@ class EndpointStore {
     }
   }
 
-  /// asset 缺失/损坏时的最终兜底（正常不会走到）；值与 COS 保持一致
+  /// asset 缺失/损坏时的最终兜底（正常不会走到）；值与 COS 保持一致。
+  /// probeApi 留空：探测流量回退业务 api，行为与历史版本一致。
   static const EndpointsConfig _fallback = EndpointsConfig(
     v: 1,
     obfs: EndpointInfo(
       id: '111.229.43.215:16606',
       relay: '',
       api: 'https://api.nemocc.top:41112',
+      probeApi: '',
       key: 'k3lsu+CTLs4OhFpq5Lh38Uvo2m8Cyb1jLz6gTCAnyCw=',
     ),
     official: EndpointInfo(
       id: 'hk.nemoco.top:60016',
       relay: '',
       api: 'https://api.nemocc.top:41112',
+      probeApi: '',
       key: 'k3lsu+CTLs4OhFpq5Lh38Uvo2m8Cyb1jLz6gTCAnyCw=',
     ),
   );
