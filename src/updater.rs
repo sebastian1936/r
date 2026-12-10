@@ -1,5 +1,5 @@
 use crate::{common::do_check_software_update, hbbs_http::create_http_client_with_url};
-use hbb_common::{bail, config, log, ResultType};
+use hbb_common::{bail, log, ResultType};
 use std::{
     io::Write,
     path::PathBuf,
@@ -83,7 +83,7 @@ fn start_auto_update_check() -> Sender<UpdateMsg> {
 
 fn start_auto_update_check_(rx_msg: Receiver<UpdateMsg>) {
     std::thread::sleep(Duration::from_secs(30));
-    if let Err(e) = check_update(false) {
+    if let Err(e) = check_update() {
         log::error!("Error checking for updates: {}", e);
     }
 
@@ -104,7 +104,7 @@ fn start_auto_update_check_(rx_msg: Receiver<UpdateMsg>) {
                     check_interval = RETRY_INTERVAL;
                     continue;
                 }
-                if let Err(e) = check_update(matches!(recv_res, Ok(UpdateMsg::CheckUpdate))) {
+                if let Err(e) = check_update() {
                     log::error!("Error checking for updates: {}", e);
                     check_interval = RETRY_INTERVAL;
                 } else {
@@ -117,12 +117,10 @@ fn start_auto_update_check_(rx_msg: Receiver<UpdateMsg>) {
     }
 }
 
-fn check_update(manually: bool) -> ResultType<()> {
+fn check_update() -> ResultType<()> {
     #[cfg(target_os = "windows")]
     let is_msi = crate::platform::is_msi_installed()?;
-    if !(manually || config::Config::get_bool_option(config::keys::OPTION_ALLOW_AUTO_UPDATE)) {
-        return Ok(());
-    }
+    // 自动更新为内置能力，无用户开关：检查到新版本即下载并在空闲窗口静默安装。
     if !do_check_software_update().is_ok() {
         // ignore
         return Ok(());

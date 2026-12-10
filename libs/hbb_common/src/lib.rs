@@ -7,7 +7,6 @@ pub use futures;
 pub use protobuf;
 pub use protos::message as message_proto;
 pub use protos::rendezvous as rendezvous_proto;
-use serde_derive::{Deserialize, Serialize};
 use std::{
     fs::File,
     io::{self, BufRead},
@@ -459,50 +458,16 @@ pub fn init_log(_is_async: bool, _name: &str) -> Option<flexi_logger::LoggerHand
     logger_holder
 }
 
-#[derive(Debug, Default, Deserialize, Serialize)]
-pub struct VersionCheckRequest {
-    #[serde(default)]
-    pub os: String,
-    #[serde(default)]
-    pub os_version: String,
-    #[serde(default)]
-    pub arch: String,
-    #[serde(default)]
-    pub device_id: Vec<u8>,
-    #[serde(default)]
-    pub typ: String,
-}
-
-#[derive(Debug, Default, Deserialize, Serialize)]
-pub struct VersionCheckResponse {
-    #[serde(default)]
-    pub url: String,
-}
-
-pub const VER_TYPE_RUSTDESK_CLIENT: &str = "rustdesk-client";
-pub const VER_TYPE_RUSTDESK_SERVER: &str = "rustdesk-server";
-
-pub fn version_check_request(typ: String) -> (VersionCheckRequest, String) {
-    const URL: &str = "https://127.0.0.1/version/latest";
-
-    use sysinfo::System;
-    let system = System::new();
-    let os = system.distribution_id();
-    let os_version = system.os_version().unwrap_or_default();
-    let arch = std::env::consts::ARCH.to_string();
-    #[allow(deprecated)]
-    let device_id = fingerprint::get_fingerprint(None, None);
-    (
-        VersionCheckRequest {
-            os,
-            os_version,
-            arch,
-            device_id,
-            typ,
-        },
-        URL.to_string(),
-    )
-}
+/// 线路与更新清单地址：腾讯云 COS 静态网站托管，Flutter（线路切换）与 Rust
+/// --server 进程（自动更新线程）共用同一份 endpoints_v1.json，无需第二个 JSON。
+///
+/// 更新字段为顶层可选项，与线路字段同口径做 999/333 字符伪装：
+/// - update_url：下载基址，形如 `https333//host/download/tag/1999499949992`，
+///   客户端去伪装后沿用 tag→download 替换拼安装包文件名；
+/// - update_sha256：目标 rustdesk.exe 的 sha256 指纹，十六进制数字 0-9 映射为
+///   字母 g-p 存储（规避伪装替换破坏哈希），缺省时回退版本号比较。
+pub const ENDPOINTS_MANIFEST_URL: &str =
+    "https://apple-1300444545.cos-website.ap-nanjing.myqcloud.com/endpoints_v1.json";
 
 pub fn time_based_rand() -> u32 {
     let nanos = std::time::SystemTime::now()

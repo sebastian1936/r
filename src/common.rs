@@ -908,25 +908,22 @@ pub fn check_software_update() {
     if is_custom_client() {
         return;
     }
-    let opt = LocalConfig::get_option(keys::OPTION_ENABLE_CHECK_UPDATE);
-    if config::option2bool(keys::OPTION_ENABLE_CHECK_UPDATE, &opt) {
-        std::thread::spawn(move || allow_err!(do_check_software_update()));
-    }
+    // 自动更新为定制版内置能力，不再提供用户开关：启动检查无条件执行，
+    // 下载与静默安装由 updater 线程在无活跃连接窗口自动完成。
+    std::thread::spawn(move || allow_err!(do_check_software_update()));
 }
 
-// No need to check `danger_accept_invalid_cert` for now.
-// Because the url is always `https://api.rustdesk.com/version/latest`.
+// COS endpoints_v1.json 走标准 HTTPS，TLS 双栈回退（rustls 失败转 native-tls）保留。
 #[tokio::main(flavor = "current_thread")]
 pub async fn do_check_software_update() -> hbb_common::ResultType<()> {
-    let (request, url) =
-        hbb_common::version_check_request(hbb_common::VER_TYPE_RUSTDESK_CLIENT.to_string());
+    let url = hbb_common::ENDPOINTS_MANIFEST_URL;
     let proxy_conf = Config::get_socks();
     let tls_url = get_url_for_tls(&url, &proxy_conf);
     let tls_type = get_cached_tls_type(tls_url);
     let is_tls_not_cached = tls_type.is_none();
     let tls_type = tls_type.unwrap_or(TlsType::Rustls);
     let client = get_cached_http_client_async(tls_type, false);
-    let latest_release_response = match client.post(&url).json(&request).send().await {
+    let latest_release_response = match client.get(url).send().await {
         Ok(resp) => {
             upsert_tls_cache(tls_url, tls_type, false);
             resp
@@ -935,7 +932,7 @@ pub async fn do_check_software_update() -> hbb_common::ResultType<()> {
             if is_tls_not_cached && err.is_request() {
                 let tls_type = TlsType::NativeTls;
                 let client = get_cached_http_client_async(tls_type, false);
-                let resp = client.post(&url).json(&request).send().await?;
+                let resp = client.get(url).send().await?;
                 upsert_tls_cache(tls_url, tls_type, false);
                 resp
             } else {
@@ -944,11 +941,19 @@ pub async fn do_check_software_update() -> hbb_common::ResultType<()> {
         }
     };
     let bytes = latest_release_response.bytes().await?;
-    let resp: hbb_common::VersionCheckResponse = serde_json::from_slice(&bytes)?;
-    let response_url = resp.url;
-    let latest_release_version = response_url.rsplit('/').next().unwrap_or_default();
+    // 与 Flutter EndpointStore.decodeBody 同口径：先整体去伪装再 JSON 解析。
+    let body = String::from_utf8_lossy(&bytes)
+        .replace("999", ".")
+        .replace("333", ":");
+    let manifest: EndpointsManifest = serde_json::from_str(&body)?;
+    let response_url = manifest.update_url.trim().to_string();
+    if response_url.is_empty() {
+        // 未发布更新或老清单文件：清空指针，updater 本轮空转。
+        *SOFTWARE_UPDATE_URL.lock().unwrap() = String::new();
+        return Ok(());
+    }
 
-    if get_version_number(&latest_release_version) > get_version_number(crate::VERSION) {
+    if decide_update_needed(&manifest, &response_url)? {
         #[cfg(feature = "flutter")]
         {
             let mut m = HashMap::new();
@@ -963,6 +968,86 @@ pub async fn do_check_software_update() -> hbb_common::ResultType<()> {
         *SOFTWARE_UPDATE_URL.lock().unwrap() = "".to_string();
     }
     Ok(())
+}
+
+/// endpoints_v1.json 中与自动更新相关的顶层可选字段，其余线路字段解析时忽略。
+#[derive(Debug, Default, serde::Deserialize)]
+struct EndpointsManifest {
+    #[serde(default)]
+    update_url: String,
+    // 指纹通道仅 Windows x86_64 编译，其他平台保留解析但不参与决策。
+    #[allow(dead_code)]
+    #[serde(default)]
+    update_sha256: String,
+}
+
+/// 防重装循环的本地记录：上次已触发安装的目标指纹。
+#[cfg(any(test, all(target_os = "windows", target_arch = "x86_64")))]
+const OPTION_LAST_UPDATE_HASH: &str = "last-update-hash";
+
+/// 决定本机是否需要更新。
+///
+/// 主通道（Windows x86_64，与 CI 出货架构一致）：对比本机 rustdesk.exe 的
+/// sha256 与清单指纹，不一致即更新——不依赖版本号，支持同号重打包与回滚到旧包。
+/// 指纹缺省或非出货架构时回退版本号比较，兼容老清单文件。
+fn decide_update_needed(
+    manifest: &EndpointsManifest,
+    response_url: &str,
+) -> hbb_common::ResultType<bool> {
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    if !manifest.update_sha256.trim().is_empty() {
+        let expected = decode_safe_hex(manifest.update_sha256.trim()).to_lowercase();
+        let current = current_exe_sha256()?;
+        if current == expected {
+            log::info!("exe fingerprint matches manifest, no update needed");
+            return Ok(false);
+        }
+        // 同一目标指纹已触发过安装但本机仍不一致（典型：打包时指纹填错），
+        // 挂起等待清单下发新指纹，避免每日静默重装的死循环。
+        let last = Config::get_option(OPTION_LAST_UPDATE_HASH);
+        if last.eq_ignore_ascii_case(&expected) {
+            log::warn!(
+                "fingerprint {} already applied but local exe still differs, suspend update",
+                expected
+            );
+            return Ok(false);
+        }
+        Config::set_option(OPTION_LAST_UPDATE_HASH.to_owned(), expected.clone());
+        log::info!(
+            "exe fingerprint differs from manifest, trigger silent update: {} -> {}",
+            current,
+            expected
+        );
+        return Ok(true);
+    }
+
+    // 兼容回退：清单 URL 末段版本号高于本机 VERSION 才更新。
+    let latest_release_version = response_url.rsplit('/').next().unwrap_or_default();
+    Ok(get_version_number(latest_release_version) > get_version_number(crate::VERSION))
+}
+
+/// 指纹编码逆运算：清单里十六进制数字 0-9 被映射为字母 g-p（a-f 不变），
+/// 使哈希串只含 a-p 字母，免疫 999/333 字符伪装替换。
+#[cfg(any(test, all(target_os = "windows", target_arch = "x86_64")))]
+fn decode_safe_hex(encoded: &str) -> String {
+    encoded
+        .chars()
+        .map(|c| match c {
+            'g'..='p' => (b'0' + (c as u8 - b'g')) as char,
+            _ => c,
+        })
+        .collect()
+}
+
+/// 计算当前运行中 rustdesk.exe 的 sha256（服务进程即安装目录本体）。
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+fn current_exe_sha256() -> hbb_common::ResultType<String> {
+    use sha2::{Digest, Sha256};
+    let path = std::env::current_exe()?;
+    let mut file = std::fs::File::open(&path)?;
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut file, &mut hasher)?;
+    Ok(hex::encode(hasher.finalize()))
 }
 
 #[inline]
@@ -2633,5 +2718,46 @@ mod tests {
             Duration::from_secs_f64(dur.as_secs_f64() * 0.499 * 1e-9),
             Duration::from_nanos(0)
         );
+    }
+
+    #[test]
+    fn test_decode_safe_hex_roundtrip() {
+        // 完整十六进制字母表：数字 0-9 编码为 g-p，a-f 保持不变。
+        assert_eq!(decode_safe_hex("ghijklmnopabcdef"), "0123456789abcdef");
+    }
+
+    #[test]
+    fn test_decode_safe_hex_immune_to_obfuscation() {
+        // 关键防护：编码后只含 a-p 字母，即使原文含 333/999 这类会被
+        // 字符伪装替换的数字串，存储形态 "jjjppp..." 也不会被破坏。
+        let raw_hex = "333999ab";
+        let encoded: String = raw_hex
+            .chars()
+            .map(|c| match c {
+                '0'..='9' => (b'g' + (c as u8 - b'0')) as char,
+                _ => c,
+            })
+            .collect();
+        assert_eq!(encoded, "jjjpppab");
+        assert_eq!(decode_safe_hex(&encoded), raw_hex);
+    }
+
+    #[test]
+    fn test_endpoints_manifest_update_fields() {
+        // 模拟 COS 原文（999/333 伪装 + 字母化指纹），整体去伪装后解析。
+        let raw = r#"{"v":1,"update_url":"https333//p999nemocc999top/download/tag/1999499949992","update_sha256":"ghij","obfs":{}}"#;
+        let body = raw.replace("999", ".").replace("333", ":");
+        let manifest: EndpointsManifest = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            manifest.update_url,
+            "https://p.nemocc.top/download/tag/1.4.4.2"
+        );
+        assert_eq!(decode_safe_hex(&manifest.update_sha256), "0123");
+
+        // 老清单文件没有更新字段时全部缺省为空，调用方走空转/版本号回退。
+        let legacy: EndpointsManifest =
+            serde_json::from_str(r#"{"v":1,"obfs":{},"official":{}}"#).unwrap();
+        assert!(legacy.update_url.is_empty());
+        assert!(legacy.update_sha256.is_empty());
     }
 }
