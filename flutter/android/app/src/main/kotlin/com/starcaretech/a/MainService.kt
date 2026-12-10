@@ -706,6 +706,9 @@ class MainService : Service() {
     @Volatile
     private var bootAutoPromptArmed = false
     private var bootAutoPromptDeadlineElapsed = 0L
+    // 武装来源标记（"boot" | "watchdog"），随 EXT_RECOVERY_ENTRY 透传给透明页做诊断区分
+    @Volatile
+    private var bootAutoPromptSource = "boot"
     private val bootAutoPromptHandler = Handler(Looper.getMainLooper())
     private val bootAutoPromptRetryRunnable = object : Runnable {
         override fun run() {
@@ -1436,7 +1439,7 @@ class MainService : Service() {
                 if (intent.getBooleanExtra(EXT_INIT_FROM_BOOT, false)) {
                     FFI.startService()
                     // 实验：无安全锁屏设备武装开机全自动授权（有密码设备内部不武装）
-                    armBootAutoPromptIfUnsecured()
+                    armBootAutoPromptIfUnsecured("boot")
                 }
                 Log.d(logTag, "service starting: ${startId}:${Thread.currentThread()}")
                 val mediaProjectionManager =
@@ -1505,12 +1508,29 @@ class MainService : Service() {
                 }
             }
             ACT_WATCHDOG_RESTART -> {
-                // 进程外看门狗（JobScheduler/无障碍 onServiceConnected）拉起：
-                // onCreate 已完成信令初始化、前台通知与保活锁，服务活着即达成目的。
-                // 锁屏被杀恢复场景绝不在此主动弹录屏框——多触发源叠加会形成弹窗风暴；
-                // 录屏恢复只走两条路：主控连接触发 startCapture 引导，或用户点恢复通知。
-                Log.i(logTag, "watchdog restart：信令已恢复，录屏等待连接或用户确认")
+                // 进程外看门狗（JobScheduler 周期任务 / 无障碍 onServiceConnected）拉起冷进程：
+                // onCreate 已完成信令初始化与保活锁。录屏恢复顺序与开机路径对齐：
+                // ① 先试静默恢复（落盘 token 在部分 Android 11~13 机型可用，成功则零打扰）；
+                // ② 失败且设备无安全锁屏时，武装锁屏自动授权窗口并立即首弹，
+                //    45s/90s 补弹、150s 窗口到期自动解除；有密码设备不武装，行为同旧版。
+                Log.i(logTag, "watchdog restart：信令已恢复，尝试录屏自动恢复")
                 runCatching { createForegroundNotification() }
+                val mediaProjectionManager =
+                    getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                if (tryRestoreMediaProjection(mediaProjectionManager)) {
+                    captureDiag("watchdog restart：静默恢复成功，无需弹窗")
+                } else {
+                    val armed = armBootAutoPromptIfUnsecured("watchdog")
+                    captureDiag("watchdog restart：静默恢复失败，自动授权武装=$armed")
+                    if (armed) {
+                        // 首弹：promptProjectionRecovery 内 bootBypass 放行锁屏/后台门控，
+                        // 透明页带 EXT_BOOT_AUTO_CONSENT=true（30s 自毁），无密码锁屏由
+                        // requestDismissKeyguard 解散后弹系统确认框，无障碍自动点击。
+                        // 3s 去抖、在途闸门、熔断均在 promptProjectionRecovery 内部生效。
+                        val outcome = requestMediaProjectionWithNotice()
+                        captureDiag("watchdog restart：自动授权首弹结局=$outcome")
+                    }
+                }
             }
             ACT_KEEPALIVE_TICK -> {
                 // Doze 周期唤醒（也可能在进程/服务被回收后由 alarm 重建投递）
@@ -2054,6 +2074,10 @@ class MainService : Service() {
         // 注意上面的全屏通知 PendingIntent 在此之前已生成，不携带该标记，
         // 用户手点通知进入的授权页不会自毁。
         intent.putExtra(EXT_BOOT_AUTO_CONSENT, bootBypass)
+        // 武装来源透传给透明页：诊断日志区分开机武装（boot_auto）与看门狗武装（watchdog_auto）
+        if (bootBypass) {
+            intent.putExtra(EXT_RECOVERY_ENTRY, "${bootAutoPromptSource}_auto")
+        }
         // 注意：全局在途闸门由 PermissionRequestTransparentActivity 持有，
         // Service 端不能先占位——否则透明页 onCreate 抢闸门必败直接 finish，
         // 系统录屏框永远弹不出来（曾导致"服务开了但录屏打不开"）。
@@ -2075,16 +2099,29 @@ class MainService : Service() {
     }
 
     /**
-     * 开机广播启动时：若设备没有安全锁屏（滑动/无），武装一个短窗口，
-     * 让录屏授权确认框直接显示在锁屏之上并由无障碍自动确认，实现无人值守
-     * 设备重启后自动恢复被控。有 PIN/图案/密码、或状态无法判断时不武装。
+     * 武装锁屏自动授权窗口。开机广播与看门狗冷启动两条路径共用。
+     * 若设备没有安全锁屏（滑动/无），武装一个短窗口，让录屏授权确认框
+     * 直接显示在锁屏之上并由无障碍自动确认，实现无人值守自动恢复被控。
+     * 有 PIN/图案/密码、或状态无法判断时不武装。
+     * @param source 诊断用来源标记："boot" | "watchdog"
+     * @return true=已武装（含此前已武装且窗口仍有效的幂等情况）；
+     *         false=设备有安全锁屏/状态未知，不武装，调用方维持通知引导
      */
-    private fun armBootAutoPromptIfUnsecured() {
+    private fun armBootAutoPromptIfUnsecured(source: String = "boot"): Boolean {
+        // 幂等：已武装且窗口仍有效，直接复用；窗口过期则先清理再重新判定
+        if (bootAutoPromptArmed) {
+            if (SystemClock.elapsedRealtime() <= bootAutoPromptDeadlineElapsed) {
+                Log.i(logTag, "$source 恢复：自动授权窗口已在武装中，复用现有窗口")
+                return true
+            }
+            disarmBootAutoPrompt("旧窗口已过期，$source 重新武装前清理")
+        }
         if (isDeviceSecureLocked()) {
-            Log.i(logTag, "开机恢复：设备有安全锁屏（或状态未知），维持通知引导，不自动弹授权页")
-            return
+            Log.i(logTag, "$source 恢复：设备有安全锁屏（或状态未知），维持通知引导，不自动弹授权页")
+            return false
         }
         bootAutoPromptArmed = true
+        bootAutoPromptSource = source
         bootAutoPromptDeadlineElapsed =
             SystemClock.elapsedRealtime() + BOOT_AUTO_PROMPT_WINDOW_MS
         bootAutoPromptHandler.removeCallbacks(bootAutoPromptRetryRunnable)
@@ -2095,13 +2132,15 @@ class MainService : Service() {
         bootAutoPromptHandler.postDelayed(bootAutoPromptRetryRunnable, BOOT_AUTO_PROMPT_RETRY2_MS)
         Log.i(
             logTag,
-            "开机恢复：设备无安全锁屏，已武装锁屏自动授权窗口 ${BOOT_AUTO_PROMPT_WINDOW_MS}ms"
+            "$source 恢复：设备无安全锁屏，已武装锁屏自动授权窗口 ${BOOT_AUTO_PROMPT_WINDOW_MS}ms"
         )
+        return true
     }
 
     private fun disarmBootAutoPrompt(reason: String) {
         if (!bootAutoPromptArmed) return
         bootAutoPromptArmed = false
+        bootAutoPromptSource = "boot"
         bootAutoPromptHandler.removeCallbacks(bootAutoPromptRetryRunnable)
         Log.i(logTag, "开机自动恢复解除武装：$reason")
     }
@@ -2180,7 +2219,8 @@ class MainService : Service() {
         silentRejectHandler.postDelayed(silentRejectRetryRunnable, SILENT_REJECT_RETRY_DELAY_MS)
     }
 
-    private fun requestMediaProjectionWithNotice() = promptProjectionRecovery(fused = false)
+    private fun requestMediaProjectionWithNotice(): String =
+        promptProjectionRecovery(fused = false)
 
     /**
      * 无人值守兜底（ADB shell 全自动重授权链）：借已配对的无线 ADB，
