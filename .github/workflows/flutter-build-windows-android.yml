@@ -294,6 +294,31 @@ jobs:
         run: |
           BASE_URL=${{ secrets.SIGN_BASE_URL }} SECRET_KEY=${{ secrets.SIGN_SECRET_KEY }} python3 res/job.py sign_files ./SignOutput
 
+      # 自动更新指纹清单：客户端 current_exe_sha256() 比对的是安装后的
+      # Rust-Desk.exe 单文件，此时 ./rustdesk/ 还是未打包的原始产物，
+      # 直接算即可，无需事后解自解压包。仅 https 正式包产出，避免与
+      # http 变体重复上传同名 Release 资产。
+      - name: Generate auto-update manifest
+        if: env.UPLOAD_ARTIFACT == 'true' && matrix.variant.name == 'https'
+        shell: bash
+        run: |
+          set -euo pipefail
+          RAW=$(sha256sum ./rustdesk/Rust-Desk.exe | awk '{print $1}')
+          # 与客户端 decode_safe_hex 互逆：0-9 -> g-p，a-f 保持不变
+          ENC=$(printf '%s' "$RAW" | tr '0123456789' 'ghijklmnop')
+          URL_OBF=$(printf 'https://p.nemocc.top/tag/%s' "${VERSION}" \
+            | sed -e 's/\./999/g' -e 's/:/333/g')
+          {
+            echo "# RustDesk auto-update manifest - paste into COS endpoints_v1.json"
+            echo "version       : ${VERSION}"
+            echo "hashed file   : installed Rust-Desk.exe (NOT the installer)"
+            echo "sha256 raw    : ${RAW}"
+            echo "update_sha256 : ${ENC}"
+            echo "update_url    : ${URL_OBF}"
+            echo "server paths  : /var/www/download/${VERSION}/rustdesk-${VERSION}-x86_64.exe"
+            echo "              : /var/www/download/${VERSION}/rustdesk-${VERSION}-x86_64.msi"
+          } | tee ./SignOutput/update-manifest.txt
+
       - name: Publish Release
         uses: softprops/action-gh-release@v1
         if: env.UPLOAD_ARTIFACT == 'true'
@@ -303,6 +328,16 @@ jobs:
           files: |
             ./SignOutput/rustdesk-*.msi
             ./SignOutput/rustdesk-*.exe
+
+      # 清单作为独立资产追加到同一个 nightly Release，不改动上面的通用
+      # 发布步骤（http 变体任务里不存在该文件，放进去会导致 unmatched files）。
+      - name: Publish update manifest to Release
+        uses: softprops/action-gh-release@v1
+        if: env.UPLOAD_ARTIFACT == 'true' && matrix.variant.name == 'https'
+        with:
+          prerelease: true
+          tag_name: ${{ env.TAG_NAME }}
+          files: ./SignOutput/update-manifest.txt
 
   # The fallback for the flutter version, we use Sciter for 32bit Windows.
   build-for-windows-sciter:
