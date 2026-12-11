@@ -108,6 +108,17 @@ jobs:
         with:
           version: ${{ env.LLVM_VERSION }}
 
+      # windows-2022 20261207 镜像起 Git Bash 不再自带 unzip，
+      # subosito/flutter-action@v2.12.0 的 setup.sh 依赖它解压 Flutter SDK，
+      # 缺了会报 "unzip: command not found" 导致后续 flutter 命令全部不可用。
+      - name: Ensure unzip is available
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          if ! command -v unzip >/dev/null 2>&1; then
+            choco install unzip -y --no-progress
+          fi
+
       - name: Install flutter
         uses: subosito/flutter-action@v2.12.0 #https://github.com/subosito/flutter-action/issues/277
         with:
