@@ -905,11 +905,10 @@ pub fn is_modifier(evt: &KeyEvent) -> bool {
 }
 
 pub fn check_software_update() {
-    if is_custom_client() {
-        return;
-    }
     // 自动更新为定制版内置能力，不再提供用户开关：启动检查无条件执行，
     // 下载与静默安装由 updater 线程在无活跃连接窗口自动完成。
+    // 定制版改名后 is_custom_client() 恒 true，此处不得再早退，否则 UI 侧
+    // 启动检查与后台 updater 线程都会被整体跳过。
     std::thread::spawn(move || allow_err!(do_check_software_update()));
 }
 

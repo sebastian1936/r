@@ -79,7 +79,10 @@ impl RendezvousMediator {
         #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
         crate::hbbs_http::app_heartbeat::start();
         #[cfg(target_os = "windows")]
-        if crate::platform::is_installed() && crate::is_server() && !crate::is_custom_client() {
+        // 定制版（APP_NAME 改名后 is_custom_client() 恒 true）同样需要私有通道
+        // 自动更新，不能再沿用官方"定制客户端禁用更新"的旧门控；updater 内部
+        // 另有仅 Windows、已安装、--server 进程及无活跃连接等防护。
+        if crate::platform::is_installed() && crate::is_server() {
             crate::updater::start_auto_update();
         }
         check_zombie();
