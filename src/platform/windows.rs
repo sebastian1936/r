@@ -2888,10 +2888,18 @@ fn kill_process_by_pids(name: &str, pids: Vec<Pid>) -> ResultType<()> {
 //    `1` and `3` must be done in custom actions.
 //    We need also to handle the command line parsing to find the tray processes.
 pub fn update_me_msi(msi: &str, quiet: bool) -> ResultType<()> {
-    let cmds = format!(
-        "chcp 65001 && msiexec /i {msi} {}",
-        if quiet { "/qn LAUNCH_TRAY_APP=N" } else { "" }
-    );
+    // Quiet mode is the built-in auto-update path, which can only be triggered
+    // by the running `--server` process, so the machine is definitively in
+    // server mode. Clear a stale `stop-service` flag and pass AUTO_UPDATE=1 so
+    // the MSI always (re)creates the service instead of skipping it when the
+    // service happens to be absent during the major-upgrade transactions.
+    let msi_args = if quiet {
+        Config::set_option("stop-service".into(), "".into());
+        "/qn LAUNCH_TRAY_APP=N AUTO_UPDATE=1"
+    } else {
+        ""
+    };
+    let cmds = format!("chcp 65001 && msiexec /i {msi} {msi_args}");
     run_cmds(cmds, false, "update-msi")?;
     Ok(())
 }

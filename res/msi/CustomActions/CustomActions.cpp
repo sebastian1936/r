@@ -341,7 +341,7 @@ UINT __stdcall SetPropertyIsServiceRunning(__in MSIHANDLE hInstall)
     DWORD cchAppName = sizeof(szAppName) / sizeof(szAppName[0]);
     wchar_t szPropertyName[500] = { 0 };
     DWORD cchPropertyName = sizeof(szPropertyName) / sizeof(szPropertyName[0]);
-    bool isRunning = false;
+    int serviceState = RD_SERVICE_NOT_EXIST;
 
     hr = WcaInitialize(hInstall, "SetPropertyIsServiceRunning");
     ExitOnFailure(hr, "Failed to initialize");
@@ -352,8 +352,26 @@ UINT __stdcall SetPropertyIsServiceRunning(__in MSIHANDLE hInstall)
     MsiGetPropertyW(hInstall, L"PropertyName", szPropertyName, &cchPropertyName);
     WcaLog(LOGMSG_STANDARD, "Try set is service running, property name : \"%ls\"", szPropertyName);
 
-    isRunning = IsServiceRunningW(szAppName);
-    MsiSetPropertyW(hInstall, szPropertyName, isRunning ? L"'N'" : L"'Y'");
+    // Three-state decision:
+    // - RUNNING: the service is active, (re)create and start it after upgrade.
+    // - NOT_EXIST: a missing service must not be read as "the user stopped it".
+    //   Recreate it; an explicit user stop is still honored via the stop-service
+    //   config key (SetPropertyFromConfig) or the AUTO_UPDATE property override.
+    // - STOPPED: the service exists but the user stopped it, keep it stopped.
+    serviceState = GetServiceStateW(szAppName);
+    if (serviceState == RD_SERVICE_STOPPED) {
+        WcaLog(LOGMSG_STANDARD, "Service \"%ls\" exists but is stopped, keep it stopped.", szAppName);
+        MsiSetPropertyW(hInstall, szPropertyName, L"'Y'");
+    }
+    else {
+        if (serviceState == RD_SERVICE_RUNNING) {
+            WcaLog(LOGMSG_STANDARD, "Service \"%ls\" is running.", szAppName);
+        }
+        else {
+            WcaLog(LOGMSG_STANDARD, "Service \"%ls\" does not exist, create it.", szAppName);
+        }
+        MsiSetPropertyW(hInstall, szPropertyName, L"'N'");
+    }
 
 LExit:
     er = SUCCEEDED(hr) ? ERROR_SUCCESS : ERROR_INSTALL_FAILURE;

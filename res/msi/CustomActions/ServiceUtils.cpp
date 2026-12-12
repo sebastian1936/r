@@ -6,6 +6,8 @@
 #include <Windows.h>
 #include <strsafe.h>
 
+#include "./Common.h"
+
 bool MyCreateServiceW(LPCWSTR serviceName, LPCWSTR displayName, LPCWSTR binaryPath)
 {
     SC_HANDLE schSCManager;
@@ -167,9 +169,46 @@ bool QueryServiceStatusExW(LPCWSTR serviceName, SERVICE_STATUS_PROCESS* status)
     return success;
 }
 
+int GetServiceStateW(LPCWSTR serviceName)
+{
+    SC_HANDLE hSCManager = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    if (hSCManager == NULL) {
+        WcaLog(LOGMSG_STANDARD, "Failed to open Service Control Manager, error: 0x%02X", GetLastError());
+        return RD_SERVICE_NOT_EXIST;
+    }
+
+    SC_HANDLE hService = OpenServiceW(hSCManager, serviceName, SERVICE_QUERY_STATUS);
+    if (hService == NULL) {
+        DWORD lastErrorCode = GetLastError();
+        CloseServiceHandle(hSCManager);
+        if (lastErrorCode == ERROR_SERVICE_DOES_NOT_EXIST) {
+            WcaLog(LOGMSG_STANDARD, "Service \"%ls\" does not exist.", serviceName);
+        }
+        else {
+            WcaLog(LOGMSG_STANDARD, "Failed to open service: %ls, error: 0x%02X", serviceName, lastErrorCode);
+        }
+        return RD_SERVICE_NOT_EXIST;
+    }
+
+    SERVICE_STATUS_PROCESS serviceStatus;
+    DWORD bytesNeeded;
+    int state = RD_SERVICE_STOPPED;
+    BOOL success = QueryServiceStatusEx(hService, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&serviceStatus), sizeof(serviceStatus), &bytesNeeded);
+    if (success) {
+        state = (serviceStatus.dwCurrentState == SERVICE_RUNNING) ? RD_SERVICE_RUNNING : RD_SERVICE_STOPPED;
+        WcaLog(LOGMSG_STANDARD, "Service \"%ls\" current state: %d.", serviceName, serviceStatus.dwCurrentState);
+    }
+    else {
+        WcaLog(LOGMSG_STANDARD, "Failed to query service: %ls, error: 0x%02X", serviceName, GetLastError());
+    }
+
+    CloseServiceHandle(hService);
+    CloseServiceHandle(hSCManager);
+
+    return state;
+}
+
 bool IsServiceRunningW(LPCWSTR serviceName)
 {
-    SERVICE_STATUS_PROCESS serviceStatus;
-    QueryServiceStatusExW(serviceName, &serviceStatus);
-    return (serviceStatus.dwCurrentState == SERVICE_RUNNING);
+    return GetServiceStateW(serviceName) == RD_SERVICE_RUNNING;
 }
