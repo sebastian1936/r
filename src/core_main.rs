@@ -386,7 +386,24 @@ pub fn core_main() -> Option<Vec<String>> {
                 hbb_common::allow_err!(crate::run_me(vec!["--tray"]));
             }
             #[cfg(windows)]
-            crate::privacy_mode::restore_reg_connectivity(true, false);
+            {
+                crate::privacy_mode::restore_reg_connectivity(true, false);
+                // 静默 MSI 自动更新以 `/qn LAUNCH_TRAY_APP=N` 运行，MSI 会杀掉全部非
+                // `--install` 进程（含本 --server 与 --tray），事务结束后只重建服务并由
+                // 服务重新拉起 --server，LaunchApp/LaunchAppTray 两个 CA 在 /qn 下均被
+                // 条件跳过，用户态 tray 无人恢复。这里与 Linux 的 --server 启动即拉起
+                // tray 的行为对齐，保证更新/服务重启后托盘自行回来。
+                // 注意：本进程持 winlogon 令牌（SYSTEM 身份），same_uid 必须传 false，
+                // 否则看不到登录用户拥有的 tray 进程；run_as_user 借 explorer 令牌以
+                // 普通用户身份启动，tray/主窗口不会继承 SYSTEM 权限。无 explorer 时
+                // （登录界面）启动会失败，仅记日志，等开机启动快捷方式在登录后兜底。
+                if !crate::check_process("--tray", false) {
+                    log::info!("No tray process found on server start, launch tray as user.");
+                    if let Err(e) = crate::platform::run_as_user(vec!["--tray"]) {
+                        log::warn!("Failed to launch tray on server start: {}", e);
+                    }
+                }
+            }
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             {
                 crate::start_server(true, false);

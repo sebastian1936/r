@@ -2881,12 +2881,11 @@ fn kill_process_by_pids(name: &str, pids: Vec<Pid>) -> ResultType<()> {
 // 1. Because `/qn` requires administrator permission and the tray app should be launched with user permission.
 //   Or launching the main window from the tray app will cause the main window to be launched with administrator permission.
 // 2. We are not able to launch the tray app if the UI is in the login screen.
-// `fn update_me()` can handle the above cases, but for msi update, we need to do more work to handle the above cases.
-//    1. Record the tray app session ids.
-//    2. Do the update.
-//    3. Restore the tray app sessions.
-//    `1` and `3` must be done in custom actions.
-//    We need also to handle the command line parsing to find the tray processes.
+// `fn update_me()` can handle the above cases, but for msi update, the calling `--server`
+// is terminated by the MSI `TerminateProcesses` custom action, so nothing after `run_cmds()`
+// here can run. The tray restore is therefore done by the freshly started `--server`:
+// see the `--tray` self-heal in the `--server` branch of `core_main.rs`, which launches
+// the tray with the logged-in user's explorer token via `run_as_user()`.
 pub fn update_me_msi(msi: &str, quiet: bool) -> ResultType<()> {
     // Quiet mode is the built-in auto-update path, which can only be triggered
     // by the running `--server` process, so the machine is definitively in
