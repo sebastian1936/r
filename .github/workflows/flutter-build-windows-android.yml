@@ -48,6 +48,41 @@ env:
   SIGN_BASE_URL: "${{ secrets.SIGN_BASE_URL }}"
 
 jobs:
+  resolve-version:
+    name: Resolve latest official version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      build_number: ${{ steps.resolve.outputs.build_number }}
+    steps:
+      - name: Resolve latest official RustDesk version
+        id: resolve
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # 每次构建实时查询官方最新正式版；官方未更新时自然沿用同一版本号。
+          RAW="$(gh api repos/rustdesk/rustdesk/releases/latest --jq .tag_name)"
+          VERSION="${RAW#v}"
+          if ! [[ "$VERSION" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            echo "::error::无法解析官方最新版本号: ${RAW}"
+            exit 1
+          fi
+          MAJOR="${BASH_REMATCH[1]}"
+          MINOR="${BASH_REMATCH[2]}"
+          PATCH="${BASH_REMATCH[3]}"
+          if [ "$MINOR" -ge 100 ] || [ "$PATCH" -ge 100 ]; then
+            echo "::error::版本号段过大，无法换算 Android versionCode: ${VERSION}"
+            exit 1
+          fi
+          # Android versionCode 随版本号单调递增（例如 1.5.5 -> 10505），
+          # 保证高于存量 1.4.4+62（62）可覆盖安装。
+          BUILD_NUMBER=$((MAJOR * 10000 + MINOR * 100 + PATCH))
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "build_number=${BUILD_NUMBER}" >> "$GITHUB_OUTPUT"
+          echo "官方最新版本: ${VERSION}, Android build number: ${BUILD_NUMBER}"
+
   generate-bridge:
     uses: ./.github/workflows/bridge.yml
 
@@ -64,8 +99,10 @@ jobs:
 
   build-for-windows-flutter:
     name: ${{ matrix.job.target }}
-    needs: [build-RustDeskTempTopMostWindow, generate-bridge]
+    needs: [resolve-version, build-RustDeskTempTopMostWindow, generate-bridge]
     runs-on: ${{ matrix.job.os }}
+    env:
+      VERSION: ${{ needs.resolve-version.outputs.version }}
     strategy:
       fail-fast: false
       matrix:
@@ -96,6 +133,13 @@ jobs:
         uses: actions/checkout@v4
         with:
           submodules: recursive
+
+      - name: Apply dynamic version
+        shell: bash
+        env:
+          ANDROID_BUILD_NUMBER: ${{ needs.resolve-version.outputs.build_number }}
+        run: |
+          python3 .github/scripts/apply_dynamic_version.py "$VERSION" "$ANDROID_BUILD_NUMBER"
 
       - name: Restore bridge files
         uses: actions/download-artifact@master
@@ -342,7 +386,10 @@ jobs:
   # The fallback for the flutter version, we use Sciter for 32bit Windows.
   build-for-windows-sciter:
     name: ${{ matrix.job.target }} (${{ matrix.job.os }})
+    needs: [resolve-version]
     runs-on: ${{ matrix.job.os }}
+    env:
+      VERSION: ${{ needs.resolve-version.outputs.version }}
     # 32 位 Sciter 包已下线：不再需要，且新版 rustup 拒绝安装 i686 host 工具链
     # （需要 --force-non-host 才能装，装完 rustup default 仍会报 host 校验错误）。
     # 需要恢复时，同时把下面 Rust 工具链安装步骤改回可用写法。
@@ -372,6 +419,13 @@ jobs:
         uses: actions/checkout@v4
         with:
           submodules: recursive
+
+      - name: Apply dynamic version
+        shell: bash
+        env:
+          ANDROID_BUILD_NUMBER: ${{ needs.resolve-version.outputs.build_number }}
+        run: |
+          python3 .github/scripts/apply_dynamic_version.py "$VERSION" "$ANDROID_BUILD_NUMBER"
 
       - name: Install LLVM and Clang
         uses: rustdesk-org/install-llvm-action-32bit@master
@@ -503,9 +557,11 @@ jobs:
 
 
   build-rustdesk-android:
-    needs: [generate-bridge]
+    needs: [resolve-version, generate-bridge]
     name: build rustdesk android apk ${{ matrix.job.target }}
     runs-on: ${{ matrix.job.os }}
+    env:
+      VERSION: ${{ needs.resolve-version.outputs.version }}
     strategy:
       fail-fast: false
       matrix:
@@ -584,6 +640,13 @@ jobs:
         uses: actions/checkout@v4
         with:
           submodules: recursive
+
+      - name: Apply dynamic version
+        shell: bash
+        env:
+          ANDROID_BUILD_NUMBER: ${{ needs.resolve-version.outputs.build_number }}
+        run: |
+          python3 .github/scripts/apply_dynamic_version.py "$VERSION" "$ANDROID_BUILD_NUMBER"
 
       - name: Install flutter
         uses: subosito/flutter-action@v2
