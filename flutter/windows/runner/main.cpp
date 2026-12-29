@@ -36,6 +36,23 @@ static bool EnsureMainWindowUnlocked(HINSTANCE dll, HWND owner) {
   return ensure_unlocked(reinterpret_cast<INT_PTR>(owner)) == 1;
 }
 
+/// Returns true when the raw command line is a plain main-window launch
+/// (desktop/start-menu shortcut, IPC relaunch, tray restore or quick support).
+/// Outbound remote sessions, uni links, install and connection-manager pages
+/// are not the main window and must keep working without the app lock.
+static bool IsMainWindowLaunch(const std::vector<std::string>& args) {
+  for (const auto& arg : args) {
+    if (arg == "--install" || arg == "--cm" || arg == "--connect" ||
+        arg == "--play" || arg == "--file-transfer" || arg == "--view-camera" ||
+        arg == "--port-forward" || arg == "--terminal" || arg == "--rdp") {
+      return false;
+    }
+  }
+  if (!args.empty() && args[0].find("://") != std::string::npos) {
+    return false;
+  }
+  return true;
+}
 
 int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
                       _In_ wchar_t *command_line, _In_ int show_command)
@@ -69,6 +86,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   const bool tray_open =
       std::find(command_line_arguments.begin(), command_line_arguments.end(),
                 "--tray-open") != command_line_arguments.end();
+  const bool main_window_launch = IsMainWindowLaunch(command_line_arguments);
 
   int args_len = 0;
   char** c_args = rustdesk_core_main(&args_len);
@@ -167,10 +185,12 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   command_line_arguments.insert(command_line_arguments.end(), rust_args.begin(), rust_args.end());
   project.set_dart_entrypoint_arguments(std::move(command_line_arguments));
 
-  // The previous UI process may have exited while the tray stayed alive. In
-  // that case there is no existing HWND to gate, so check before creating and
-  // showing the new main window.
-  if (tray_open && !EnsureMainWindowUnlocked(hInstance, nullptr)) {
+  // The previous UI process may have exited while the tray stayed alive (e.g.
+  // right after boot or an upgrade), in which case there is no existing HWND
+  // to gate. Plain main-window launches such as double-clicking the desktop
+  // shortcut or restoring from the tray must unlock before the window exists.
+  if ((tray_open || main_window_launch) &&
+      !EnsureMainWindowUnlocked(hInstance, nullptr)) {
     return EXIT_FAILURE;
   }
 
