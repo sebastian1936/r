@@ -1,0 +1,319 @@
+name: Publish Windows update
+
+# 手动发版流水线：把验证过的 nightly 产物发布给存量客户端。
+# 依次完成：
+#   1. 从 GitHub Release 下载 exe / msi / update-manifest.txt；
+#   2. 按 update-manifest.txt 生成新的 COS endpoints_v1.json（只改 update_url /
+#      update_sha256，其余线路字段原样保留）；
+#   3. 上传两个安装包到下载服务器 /var/www/download/<版本>/；
+#   4. 上传新的 endpoints_v1.json 到 COS（触发客户端自动更新）；
+#   5. 公网回读校验配置与两个下载链接。
+#
+# 需要的仓库 Secrets：
+#   RELEASE_SSH_KEY          下载服务器 root SSH 私钥（内容与 .ssh/nemo 一致）
+#   TENCENT_COS_SECRET_ID    腾讯云 COS 子账号 SecretId（bucket apple-1300444545 写权限）
+#   TENCENT_COS_SECRET_KEY   腾讯云 COS 子账号 SecretKey
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "GitHub Release tag to fetch installers from"
+        required: false
+        default: "nightly"
+      dry_run:
+        description: "Only download and preview changes (do not upload anything)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-windows-update
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+      DRY_RUN: ${{ inputs.dry_run }}
+      RELEASE_SERVER: 119.45.121.227
+      RELEASE_SERVER_USER: root
+      RELEASE_SERVER_PORT: "22"
+      DOWNLOAD_DIR: /var/www/download
+      COS_BUCKET: apple-1300444545
+      COS_REGION: ap-nanjing
+      COS_WEBSITE: https://apple-1300444545.cos-website.ap-nanjing.myqcloud.com
+      PUBLIC_DOWNLOAD_BASE: https://api-v2.nemocc.top/download
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_SSH_KEY: ${{ secrets.RELEASE_SSH_KEY }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.TENCENT_COS_SECRET_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.TENCENT_COS_SECRET_KEY }}
+      AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+      AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+    steps:
+      - name: Validate secrets and inputs
+        run: |
+          set -euo pipefail
+          test -n "${RELEASE_TAG}"
+          if [ "$DRY_RUN" != "true" ]; then
+            test -n "${RELEASE_SSH_KEY:-}" || { echo "::error::缺少仓库 Secret RELEASE_SSH_KEY"; exit 1; }
+            test -n "${AWS_ACCESS_KEY_ID:-}" || { echo "::error::缺少仓库 Secret TENCENT_COS_SECRET_ID"; exit 1; }
+            test -n "${AWS_SECRET_ACCESS_KEY:-}" || { echo "::error::缺少仓库 Secret TENCENT_COS_SECRET_KEY"; exit 1; }
+          fi
+          echo "release=$RELEASE_TAG dry_run=$DRY_RUN"
+
+      - name: Download update manifest
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern update-manifest.txt --dir dist --clobber
+          cat dist/update-manifest.txt
+
+      - name: Parse manifest and check release assets
+        id: manifest
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' > manifest.env
+          import re
+          text = open("dist/update-manifest.txt", encoding="utf-8").read()
+          fields = {}
+          for line in text.splitlines():
+              if ":" in line and not line.startswith("#"):
+                  k, v = line.split(":", 1)
+                  fields[k.strip()] = v.strip()
+          version = fields["version"]
+          enc = fields["update_sha256"]
+          raw = fields["sha256 raw"]
+          if not re.fullmatch(r"[0-9]+(\.[0-9]+)+", version):
+              raise SystemExit(f"invalid version: {version!r}")
+          if not re.fullmatch(r"[a-p]{64}", enc):
+              raise SystemExit(f"invalid update_sha256: {enc!r}")
+          if not re.fullmatch(r"[0-9a-f]{64}", raw):
+              raise SystemExit(f"invalid sha256 raw: {raw!r}")
+          decoded = "".join(
+              str(ord(c) - ord("g")) if "g" <= c <= "p" else c for c in enc
+          )
+          if decoded != raw:
+              raise SystemExit(
+                  f"update_sha256 does not decode to sha256 raw: {decoded} != {raw}"
+              )
+          print(f"VERSION={version}")
+          print(f"UPDATE_SHA256={enc}")
+          print(f"SHA256_RAW={raw}")
+          PY
+          cat manifest.env >> "$GITHUB_OUTPUT"
+          VERSION="$(sed -n 's/^VERSION=//p' manifest.env)"
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" > release.json
+          python3 - "$VERSION" <<'PY'
+          import json, sys
+          from datetime import datetime
+          version = sys.argv[1]
+          assets = {a["name"]: a for a in json.load(open("release.json"))["assets"]}
+          names = [
+              f"rustdesk-{version}-x86_64.exe",
+              f"rustdesk-{version}-x86_64.msi",
+              "update-manifest.txt",
+          ]
+          times = []
+          for n in names:
+              if n not in assets:
+                  raise SystemExit(f"release is missing asset: {n}")
+              times.append(datetime.fromisoformat(assets[n]["updated_at"].replace("Z", "+00:00")))
+              print(f"{n}: size={assets[n]['size']} updated_at={assets[n]['updated_at']}")
+          spread = (max(times) - min(times)).total_seconds()
+          if spread > 1800:
+              raise SystemExit(
+                  f"assets are not from one build (updated_at spread {int(spread)}s); "
+                  "wait for the release job to finish and retry"
+              )
+          PY
+
+      - name: Download installers
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.manifest.outputs.VERSION }}"
+          for ext in exe msi; do
+            name="rustdesk-${VERSION}-x86_64.${ext}"
+            gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --pattern "$name" --dir dist --clobber
+            test -s "dist/$name"
+          done
+          ls -lh dist
+
+      - name: Build endpoints_v1.json
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.manifest.outputs.VERSION }}"
+          ENC="${{ steps.manifest.outputs.UPDATE_SHA256 }}"
+          curl -fsSL --retry 3 --max-time 30 \
+            "$COS_WEBSITE/endpoints_v1.json?t=$(date +%s)" \
+            -o dist/endpoints_v1.json.orig
+          python3 - "$VERSION" "$ENC" <<'PY'
+          import json, re, sys
+          version, enc = sys.argv[1], sys.argv[2]
+
+          def decode(s):
+              return s.replace("999", ".").replace("333", ":")
+
+          def encode(s):
+              return s.replace(".", "999").replace(":", "333")
+
+          raw = open("dist/endpoints_v1.json.orig", encoding="utf-8", newline="").read()
+          cfg = json.loads(decode(raw))
+          old_url = decode(cfg.get("update_url", "")).strip()
+          if "/tag/" in old_url:
+              new_url = re.sub(r"/tag/[^/]+$", "/tag/" + version, old_url)
+          else:
+              new_url = f"https://api-v2.nemocc.top/tag/{version}"
+          new_url_obf = encode(new_url)
+
+          new_raw, n1 = re.subn(
+              r'("update_url"\s*:\s*")[^"]*(")',
+              lambda m: m.group(1) + new_url_obf + m.group(2),
+              raw,
+          )
+          new_raw, n2 = re.subn(
+              r'("update_sha256"\s*:\s*")[^"]*(")',
+              lambda m: m.group(1) + enc + m.group(2),
+              new_raw,
+          )
+          if n1 != 1 or n2 != 1:
+              raise SystemExit("failed to patch update_url/update_sha256 in endpoints_v1.json")
+
+          parsed = json.loads(decode(new_raw))
+          if parsed["update_sha256"] != enc:
+              raise SystemExit("update_sha256 validation failed")
+          if decode(parsed["update_url"]) != new_url:
+              raise SystemExit("update_url validation failed")
+          for section in ("obfs", "official"):
+              part = parsed.get(section) or {}
+              if not (part.get("id") and part.get("api") and part.get("key")):
+                  raise SystemExit(f"endpoints_v1.json section {section} is invalid")
+
+          with open("dist/endpoints_v1.json", "w", encoding="utf-8", newline="") as f:
+              f.write(new_raw)
+          print("old update_url:", old_url)
+          print("new update_url:", new_url, "->", new_url_obf)
+          print("update_sha256:", enc)
+          PY
+          diff -u dist/endpoints_v1.json.orig dist/endpoints_v1.json || true
+
+      - name: Upload installers to download server
+        if: ${{ !inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.manifest.outputs.VERSION }}"
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$RELEASE_SSH_KEY" | tr -d '\r' > ~/.ssh/release_key
+          chmod 600 ~/.ssh/release_key
+          SSH_OPTS=(-i ~/.ssh/release_key -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=30 -o ServerAliveInterval=30)
+          REMOTE="${RELEASE_SERVER_USER}@${RELEASE_SERVER}"
+          ssh "${SSH_OPTS[@]}" -p "$RELEASE_SERVER_PORT" "$REMOTE" \
+            "mkdir -p '${DOWNLOAD_DIR}/${VERSION}'"
+          for ext in exe msi; do
+            name="rustdesk-${VERSION}-x86_64.${ext}"
+            scp -i ~/.ssh/release_key -P "$RELEASE_SERVER_PORT" \
+              -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
+              -o ConnectTimeout=30 -o ServerAliveInterval=30 \
+              "dist/$name" "${REMOTE}:${DOWNLOAD_DIR}/${VERSION}/$name"
+          done
+          ssh "${SSH_OPTS[@]}" -p "$RELEASE_SERVER_PORT" "$REMOTE" \
+            "chmod 644 '${DOWNLOAD_DIR}/${VERSION}/rustdesk-${VERSION}-x86_64.exe' '${DOWNLOAD_DIR}/${VERSION}/rustdesk-${VERSION}-x86_64.msi'"
+          LOCAL_SHA=$(cd dist && sha256sum "rustdesk-${VERSION}-x86_64.exe" "rustdesk-${VERSION}-x86_64.msi" | awk '{print $1}' | tr '\n' ' ')
+          REMOTE_SHA=$(ssh "${SSH_OPTS[@]}" -p "$RELEASE_SERVER_PORT" "$REMOTE" \
+            "sha256sum '${DOWNLOAD_DIR}/${VERSION}/rustdesk-${VERSION}-x86_64.exe' '${DOWNLOAD_DIR}/${VERSION}/rustdesk-${VERSION}-x86_64.msi' | awk '{print \$1}' | tr '\n' ' '")
+          if [ "$LOCAL_SHA" != "$REMOTE_SHA" ]; then
+            echo "::error::远端安装包 sha256 校验不一致"
+            echo "local : $LOCAL_SHA"
+            echo "remote: $REMOTE_SHA"
+            exit 1
+          fi
+          echo "installer sha256 verified: $REMOTE_SHA"
+
+      - name: Upload COS endpoints_v1.json
+        if: ${{ !inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          aws configure set region "$COS_REGION"
+          aws configure set s3.addressing_style virtual
+          aws configure set s3.preferred_transfer_client classic
+          aws configure set s3.multipart_threshold 1MB
+          aws configure set s3.multipart_chunksize 1MB
+          aws configure set max_attempts 5
+          if ! aws s3 cp dist/endpoints_v1.json "s3://${COS_BUCKET}/endpoints_v1.json" \
+              --endpoint-url https://cos.accelerate.myqcloud.com \
+              --region "$COS_REGION" --content-type application/json; then
+            echo "加速域名上传失败，回退地域域名重试..."
+            aws s3 cp dist/endpoints_v1.json "s3://${COS_BUCKET}/endpoints_v1.json" \
+              --endpoint-url "https://cos.${COS_REGION}.myqcloud.com" \
+              --region "$COS_REGION" --content-type application/json
+          fi
+
+      - name: Verify public config and download URLs
+        if: ${{ !inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.manifest.outputs.VERSION }}"
+          ENC="${{ steps.manifest.outputs.UPDATE_SHA256 }}"
+
+          ok=0
+          for i in $(seq 1 10); do
+            if curl -fsSL --max-time 20 \
+                "$COS_WEBSITE/endpoints_v1.json?t=$(date +%s)" \
+                -o dist/endpoints_v1.json.pub && \
+               cmp -s dist/endpoints_v1.json dist/endpoints_v1.json.pub; then
+              ok=1
+              break
+            fi
+            sleep 3
+          done
+          if [ "$ok" != "1" ]; then
+            echo "::error::COS endpoints_v1.json 回读不一致"
+            exit 1
+          fi
+          python3 - "$ENC" <<'PY'
+          import json, sys
+          enc = sys.argv[1]
+          raw = open("dist/endpoints_v1.json.pub", encoding="utf-8").read()
+          cfg = json.loads(raw.replace("999", ".").replace("333", ":"))
+          assert cfg["update_sha256"] == enc, "update_sha256 mismatch"
+          print("COS config verified:", json.loads(raw.replace("999", ".").replace("333", ":"))["update_url"])
+          PY
+
+          for ext in exe msi; do
+            name="rustdesk-${VERSION}-x86_64.${ext}"
+            url="${PUBLIC_DOWNLOAD_BASE}/${VERSION}/${name}"
+            headers="$(curl -sSIL --max-time 30 --retry 3 "$url")"
+            code="$(printf '%s\n' "$headers" | awk '/^HTTP\//{c=$2} END{print c}')"
+            length="$(printf '%s\n' "$headers" | awk 'tolower($1)=="content-length:"{v=$2} END{gsub(/\r/,"",v); print v}')"
+            local_len="$(stat -c%s "dist/$name")"
+            echo "$url -> HTTP $code, content-length=$length, local=$local_len"
+            if [ "$code" != "200" ] || [ "$length" != "$local_len" ]; then
+              echo "::error::公网下载校验失败: $url"
+              exit 1
+            fi
+          done
+
+      - name: Write job summary
+        if: always()
+        run: |
+          {
+            echo "## Publish Windows update"
+            echo ""
+            echo "- release tag: \`${RELEASE_TAG}\`"
+            echo "- dry run: \`${DRY_RUN}\`"
+            if [ -n "${{ steps.manifest.outputs.VERSION }}" ]; then
+              VERSION="${{ steps.manifest.outputs.VERSION }}"
+              echo "- version: \`${VERSION}\`"
+              echo "- update_sha256: \`${{ steps.manifest.outputs.UPDATE_SHA256 }}\`"
+              echo "- installer dir: \`${DOWNLOAD_DIR}/${VERSION}/\`"
+              echo "- public urls:"
+              echo "  - ${PUBLIC_DOWNLOAD_BASE}/${VERSION}/rustdesk-${VERSION}-x86_64.exe"
+              echo "  - ${PUBLIC_DOWNLOAD_BASE}/${VERSION}/rustdesk-${VERSION}-x86_64.msi"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
