@@ -211,29 +211,39 @@ jobs:
           install -m 700 -d ~/.ssh
           printf '%s\n' "$RELEASE_SSH_KEY" | tr -d '\r' > ~/.ssh/release_key
           chmod 600 ~/.ssh/release_key
-          SSH_OPTS=(-i ~/.ssh/release_key -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=30 -o ServerAliveInterval=30)
+          SSH_OPTS=(-i ~/.ssh/release_key -p "$RELEASE_SERVER_PORT" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=30 -o ServerAliveInterval=30)
+          SCP_OPTS=(-i ~/.ssh/release_key -P "$RELEASE_SERVER_PORT" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=30 -o ServerAliveInterval=30)
           REMOTE="${RELEASE_SERVER_USER}@${RELEASE_SERVER}"
-          ssh "${SSH_OPTS[@]}" -p "$RELEASE_SERVER_PORT" "$REMOTE" \
-            "mkdir -p '${DOWNLOAD_DIR}/${VERSION}'"
+          DEST_DIR="${DOWNLOAD_DIR}/${VERSION}"
+          # 先上传到同文件系统的隐藏临时目录，两个包都校验通过后再 mv 替换正式文件，
+          # 避免逐个覆盖期间客户端下载到新旧混合的安装包；COS 配置在替换之后才更新。
+          STAGE_DIR="${DOWNLOAD_DIR}/.staging-${VERSION}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          cleanup() {
+            ssh "${SSH_OPTS[@]}" "$REMOTE" "rm -rf '${STAGE_DIR}'" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          ssh "${SSH_OPTS[@]}" "$REMOTE" "mkdir -p '${STAGE_DIR}'"
           for ext in exe msi; do
             name="rustdesk-${VERSION}-x86_64.${ext}"
-            scp -i ~/.ssh/release_key -P "$RELEASE_SERVER_PORT" \
-              -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
-              -o ConnectTimeout=30 -o ServerAliveInterval=30 \
-              "dist/$name" "${REMOTE}:${DOWNLOAD_DIR}/${VERSION}/$name"
+            scp "${SCP_OPTS[@]}" "dist/$name" "${REMOTE}:${STAGE_DIR}/$name"
           done
-          ssh "${SSH_OPTS[@]}" -p "$RELEASE_SERVER_PORT" "$REMOTE" \
-            "chmod 644 '${DOWNLOAD_DIR}/${VERSION}/rustdesk-${VERSION}-x86_64.exe' '${DOWNLOAD_DIR}/${VERSION}/rustdesk-${VERSION}-x86_64.msi'"
+          ssh "${SSH_OPTS[@]}" "$REMOTE" \
+            "chmod 644 '${STAGE_DIR}/rustdesk-${VERSION}-x86_64.exe' '${STAGE_DIR}/rustdesk-${VERSION}-x86_64.msi'"
+
           LOCAL_SHA=$(cd dist && sha256sum "rustdesk-${VERSION}-x86_64.exe" "rustdesk-${VERSION}-x86_64.msi" | awk '{print $1}' | tr '\n' ' ')
-          REMOTE_SHA=$(ssh "${SSH_OPTS[@]}" -p "$RELEASE_SERVER_PORT" "$REMOTE" \
-            "sha256sum '${DOWNLOAD_DIR}/${VERSION}/rustdesk-${VERSION}-x86_64.exe' '${DOWNLOAD_DIR}/${VERSION}/rustdesk-${VERSION}-x86_64.msi' | awk '{print \$1}' | tr '\n' ' '")
-          if [ "$LOCAL_SHA" != "$REMOTE_SHA" ]; then
-            echo "::error::远端安装包 sha256 校验不一致"
+          STAGE_SHA=$(ssh "${SSH_OPTS[@]}" "$REMOTE" \
+            "sha256sum '${STAGE_DIR}/rustdesk-${VERSION}-x86_64.exe' '${STAGE_DIR}/rustdesk-${VERSION}-x86_64.msi' | awk '{print \$1}' | tr '\n' ' '")
+          if [ "$LOCAL_SHA" != "$STAGE_SHA" ]; then
+            echo "::error::临时目录安装包 sha256 校验不一致，放弃替换"
             echo "local : $LOCAL_SHA"
-            echo "remote: $REMOTE_SHA"
+            echo "stage : $STAGE_SHA"
             exit 1
           fi
-          echo "installer sha256 verified: $REMOTE_SHA"
+
+          ssh "${SSH_OPTS[@]}" "$REMOTE" \
+            "mkdir -p '${DEST_DIR}' && mv -f '${STAGE_DIR}/rustdesk-${VERSION}-x86_64.exe' '${DEST_DIR}/rustdesk-${VERSION}-x86_64.exe' && mv -f '${STAGE_DIR}/rustdesk-${VERSION}-x86_64.msi' '${DEST_DIR}/rustdesk-${VERSION}-x86_64.msi' && rmdir '${STAGE_DIR}'"
+          echo "installers swapped into ${DEST_DIR}: $LOCAL_SHA"
 
       - name: Upload COS endpoints_v1.json
         if: ${{ !inputs.dry_run }}
