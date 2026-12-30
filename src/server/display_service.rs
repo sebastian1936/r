@@ -304,6 +304,11 @@ pub(super) fn get_display_info(idx: usize) -> Option<DisplayInfo> {
 // Display to DisplayInfo
 // The DisplayInfo is be sent to the peer.
 pub(super) fn check_update_displays(all: &Vec<Display>) {
+    let _ = update_sync_displays(all);
+}
+
+/// Return the converted input snapshot while updating the shared display cache.
+pub(super) fn update_sync_displays(all: &Vec<Display>) -> Vec<DisplayInfo> {
     // For compatibility: if only one display, scale remains 1.0 and we use the physical size for `uinput`.
     // If there are multiple displays, we use the logical size for `uinput` by setting scale to d.scale().
     #[cfg(target_os = "linux")]
@@ -346,7 +351,17 @@ pub(super) fn check_update_displays(all: &Vec<Display>) {
             }
         })
         .collect::<Vec<DisplayInfo>>();
-    SYNC_DISPLAYS.lock().unwrap().check_changed(displays);
+    SYNC_DISPLAYS.lock().unwrap().check_changed(&displays);
+    displays
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn set_wayland_uinput_rect(_rect: (i32, i32, i32, i32)) {}
+
+#[cfg(target_os = "linux")]
+pub(super) fn set_wayland_layout_baseline(
+    _baseline: Vec<scrap::wayland::display::DisplayRect>,
+) {
 }
 
 pub fn is_inited_msg() -> Option<Message> {
@@ -361,7 +376,8 @@ pub async fn update_get_sync_displays_on_login() -> ResultType<Vec<DisplayInfo>>
     #[cfg(target_os = "linux")]
     {
         if !is_x11() {
-            return super::wayland::get_displays().await;
+            let (displays, _primary) = super::wayland::get_displays_and_primary().await?;
+            return Ok(displays);
         }
     }
     #[cfg(not(windows))]

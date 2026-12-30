@@ -24,6 +24,60 @@ pub use env_logger;
 pub use log;
 pub mod bytes_codec;
 pub use anyhow::{self, bail};
+
+/// Returns true if the log at `key` should be emitted now (at most once per `dur`).
+pub fn throttled_log_should_log(key: &'static str, dur: std::time::Duration) -> bool {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+    static LAST: OnceLock<Mutex<std::collections::HashMap<&'static str, Instant>>> =
+        OnceLock::new();
+    let now = Instant::now();
+    let mut last = LAST
+        .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap();
+    match last.get(key) {
+        Some(t) if now.duration_since(*t) < dur => false,
+        _ => {
+            last.insert(key, now);
+            true
+        }
+    }
+}
+
+#[macro_export]
+macro_rules! throttled_log {
+    ($dur:expr, error, $($arg:tt)*) => {{
+        let __key = concat!(module_path!(), ":", file!(), ":", line!());
+        if $crate::throttled_log_should_log(__key, $dur) {
+            $crate::log::error!($($arg)*);
+        }
+    }};
+    ($dur:expr, warn, $($arg:tt)*) => {{
+        let __key = concat!(module_path!(), ":", file!(), ":", line!());
+        if $crate::throttled_log_should_log(__key, $dur) {
+            $crate::log::warn!($($arg)*);
+        }
+    }};
+    ($dur:expr, info, $($arg:tt)*) => {{
+        let __key = concat!(module_path!(), ":", file!(), ":", line!());
+        if $crate::throttled_log_should_log(__key, $dur) {
+            $crate::log::info!($($arg)*);
+        }
+    }};
+    ($dur:expr, debug, $($arg:tt)*) => {{
+        let __key = concat!(module_path!(), ":", file!(), ":", line!());
+        if $crate::throttled_log_should_log(__key, $dur) {
+            $crate::log::debug!($($arg)*);
+        }
+    }};
+    ($dur:expr, trace, $($arg:tt)*) => {{
+        let __key = concat!(module_path!(), ":", file!(), ":", line!());
+        if $crate::throttled_log_should_log(__key, $dur) {
+            $crate::log::trace!($($arg)*);
+        }
+    }};
+}
 pub use futures_util;
 pub mod config;
 pub mod fs;
