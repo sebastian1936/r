@@ -36,6 +36,16 @@ use hbb_common::{
 };
 use crate::{common::is_server, privacy_mode, rendezvous_mediator::RendezvousMediator};
 
+#[cfg(all(target_os = "linux", feature = "drm"))]
+#[path = "ipc/drm.rs"]
+mod ipc_drm;
+#[cfg(all(target_os = "linux", feature = "drm"))]
+pub use ipc_drm::{start_drm, DmabufDesc, DrmDisplayInfo};
+#[cfg(all(target_os = "linux", feature = "drm"))]
+pub(crate) use ipc_drm::DrmConn;
+#[cfg(all(target_os = "linux", feature = "drm"))]
+pub(crate) use ipc_drm::connect_drm;
+
 // IPC actions here.
 pub const IPC_ACTION_CLOSE: &str = "close";
 pub static EXIT_RECV_CLOSE: AtomicBool = AtomicBool::new(true);
@@ -303,6 +313,96 @@ pub enum Data {
     PlugInHeadlessDisplay,
     #[cfg(windows)]
     PlugInHeadlessDisplayResult(Result<(), String>),
+    // --- DRM/KMS capture (opt-in `drm` feature) over the `_drm` service-scoped channel ---
+    #[cfg(all(target_os = "linux", feature = "drm"))]
+    DrmHello { wake: bool },
+    #[cfg(all(target_os = "linux", feature = "drm"))]
+    DrmStart {
+        display: i32,
+        need_cpu: bool,
+        #[serde(default)]
+        no_packet: bool,
+    },
+    #[cfg(all(target_os = "linux", feature = "drm"))]
+    DrmDisplayList(Vec<DrmDisplayInfo>),
+    #[cfg(all(target_os = "linux", feature = "drm"))]
+    DrmDisplaysChanged(Vec<DrmDisplayInfo>),
+    #[cfg(all(target_os = "linux", feature = "drm"))]
+    DrmFrame {
+        width: u32,
+        height: u32,
+        #[serde(default)]
+        plane_rotation: Option<u32>,
+        #[serde(default)]
+        cursor_pos: Option<(i32, i32)>,
+    },
+    #[cfg(all(target_os = "linux", feature = "drm"))]
+    DrmFrameDmabuf(DmabufDesc),
+    #[cfg(all(target_os = "linux", feature = "drm"))]
+    DrmCursor {
+        id: u64,
+        width: u32,
+        height: u32,
+        hotx: i32,
+        hoty: i32,
+        #[serde(default = "legacy_hot_measured")]
+        hot_measured: bool,
+    },
+}
+
+#[cfg(all(target_os = "linux", feature = "drm"))]
+fn legacy_hot_measured() -> bool {
+    true
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn peer_uid_from_fd(fd: std::os::raw::c_int) -> Option<u32> {
+    let mut cred: hbb_common::libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<hbb_common::libc::ucred>() as _;
+    let rc = unsafe {
+        hbb_common::libc::getsockopt(
+            fd,
+            hbb_common::libc::SOL_SOCKET,
+            hbb_common::libc::SO_PEERCRED,
+            &mut cred as *mut _ as *mut _,
+            &mut len,
+        )
+    };
+    if rc == 0 {
+        Some(cred.uid as u32)
+    } else {
+        None
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "drm"))]
+#[inline]
+pub(crate) fn active_uid_cached() -> Option<u32> {
+    crate::platform::linux::get_active_userid_cached()
+}
+
+#[cfg(all(target_os = "linux", feature = "drm"))]
+pub(crate) fn authorize_service_scoped_ipc_connection(stream: &Connection, postfix: &str) -> bool {
+    let peer_uid = stream.peer_uid();
+    let authorized = match peer_uid {
+        Some(0) => true,
+        Some(uid) => crate::platform::linux::get_active_userid()
+            .trim()
+            .parse::<u32>()
+            .ok()
+            == Some(uid),
+        None => false,
+    };
+    if !authorized {
+        hbb_common::throttled_log!(
+            std::time::Duration::from_secs(5),
+            warn,
+            "Rejected unauthorized connection on protected service-scoped IPC channel: postfix={}, peer_uid={:?}",
+            postfix,
+            peer_uid
+        );
+    }
+    authorized
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -967,6 +1067,17 @@ pub struct ConnectionTmpl<T> {
 
 pub type Connection = ConnectionTmpl<Conn>;
 
+#[cfg(target_os = "linux")]
+impl<T> ConnectionTmpl<T>
+where
+    T: AsyncRead + AsyncWrite + std::marker::Unpin + std::os::fd::AsRawFd,
+{
+    pub(crate) fn peer_uid(&self) -> Option<u32> {
+        use std::os::fd::AsRawFd;
+        peer_uid_from_fd(self.inner.get_ref().as_raw_fd())
+    }
+}
+
 impl<T> ConnectionTmpl<T>
 where
     T: AsyncRead + AsyncWrite + std::marker::Unpin,
@@ -1034,6 +1145,12 @@ where
             }
         }
     }
+}
+
+#[cfg(all(target_os = "linux", feature = "drm"))]
+#[tokio::main(flavor = "current_thread")]
+pub async fn sync_drm_capture_to_service_blocking(was_on: bool) {
+    crate::platform::linux::sync_drm_capture_to_service(was_on).await
 }
 
 #[tokio::main(flavor = "current_thread")]

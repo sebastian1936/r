@@ -31,6 +31,367 @@ lazy_static::lazy_static! {
     static ref SYNC_DISPLAYS: Arc<Mutex<SyncDisplaysInfo>> = Default::default();
 }
 
+#[cfg(target_os = "linux")]
+lazy_static::lazy_static! {
+    static ref WAYLAND_UINPUT_RECT: Mutex<WaylandUinputRect> = Default::default();
+    static ref WAYLAND_LAYOUT: Mutex<WaylandLayout> = Default::default();
+}
+
+#[cfg(target_os = "linux")]
+const WAYLAND_LAYOUT_CHECK_INTERVAL: Duration = Duration::from_millis(1500);
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct WaylandUinputRect {
+    rect: Option<(i32, i32, i32, i32)>,
+    last_check: Option<std::time::Instant>,
+}
+
+// Per-display layout used to correct injected coordinates when the compositor moves a
+// monitor mid-session. The client keeps sending coordinates offset by the layout it was
+// told at session init (`baseline`); we remap them onto the current layout (`live`).
+// https://github.com/rustdesk/rustdesk/issues/15601
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct WaylandLayout {
+    baseline: Vec<scrap::wayland::display::DisplayRect>,
+    live: Vec<scrap::wayland::display::DisplayRect>,
+    seen: Vec<scrap::wayland::display::DisplayRect>,
+    unseen_build: Option<u64>,
+}
+
+#[cfg(target_os = "linux")]
+impl WaylandLayout {
+    fn reset_baseline(&mut self, baseline: Vec<scrap::wayland::display::DisplayRect>) {
+        if self.seen.is_empty() {
+            let previous = std::mem::take(&mut self.baseline);
+            self.seen = previous;
+        }
+        self.baseline = baseline;
+        self.live.clear();
+    }
+
+    fn edge(
+        &self,
+        live: &[scrap::wayland::display::DisplayRect],
+        snapshot_missing: bool,
+        generation: u64,
+    ) -> bool {
+        if self.unseen_build == Some(generation) {
+            return true;
+        }
+        if !self.seen.is_empty() {
+            return self.seen != live;
+        }
+        if self.baseline.is_empty() {
+            return snapshot_missing;
+        }
+        self.baseline != live
+    }
+
+    fn observe(&mut self, live: &[scrap::wayland::display::DisplayRect]) {
+        self.live = live.to_vec();
+        self.seen = live.to_vec();
+        self.unseen_build = None;
+    }
+
+    fn note_capturer(&mut self, built_on: &[scrap::wayland::display::DisplayRect], built_gen: u64) {
+        if built_on.is_empty() {
+            return;
+        }
+        if self.seen.is_empty() {
+            self.seen = built_on.to_vec();
+        } else if self.seen != built_on {
+            self.unseen_build = Some(self.unseen_build.map_or(built_gen, |g| g.max(built_gen)));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+static WAYLAND_LAYOUT_DRIFTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(all(target_os = "linux", feature = "drm"))]
+pub(crate) fn wayland_layout_drifted() -> bool {
+    WAYLAND_LAYOUT_DRIFTED.load(Ordering::Relaxed)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn set_wayland_uinput_rect(rect: (i32, i32, i32, i32)) {
+    WAYLAND_UINPUT_RECT.lock().unwrap().rect = Some(rect);
+}
+
+#[cfg(all(target_os = "linux", feature = "drm"))]
+static INPUT_MAP_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+#[cfg(all(target_os = "linux", feature = "drm"))]
+static INPUT_MAP_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(all(target_os = "linux", feature = "drm"))]
+pub(crate) fn input_map_gen() -> u64 {
+    INPUT_MAP_GEN.load(Ordering::Acquire)
+}
+#[cfg(all(target_os = "linux", feature = "drm"))]
+pub(crate) fn input_map_epoch() -> u64 {
+    INPUT_MAP_EPOCH.load(Ordering::Relaxed)
+}
+#[cfg(all(target_os = "linux", feature = "drm"))]
+pub(super) fn note_input_map_adopted(gen: u64) {
+    INPUT_MAP_EPOCH.fetch_add(1, Ordering::Relaxed);
+    INPUT_MAP_GEN.store(gen, Ordering::Release);
+}
+#[cfg(all(target_os = "linux", feature = "drm"))]
+pub(super) fn note_input_map_ready(gen: u64) {
+    INPUT_MAP_GEN.store(gen, Ordering::Release);
+}
+#[cfg(all(target_os = "linux", feature = "drm"))]
+pub(super) fn note_input_map_unknown() {
+    WAYLAND_UINPUT_RECT.lock().unwrap().rect = None;
+    note_input_map_adopted(u64::MAX);
+}
+#[cfg(all(target_os = "linux", feature = "drm"))]
+pub(super) const UINPUT_APPLY_LOG_INTERVAL: Duration = Duration::from_secs(600);
+#[cfg(all(target_os = "linux", feature = "drm"))]
+pub(super) fn run_uinput_apply<R: Send + 'static>(
+    job: impl FnOnce(&tokio::runtime::Runtime) -> R + Send + 'static,
+) -> tokio::sync::oneshot::Receiver<R> {
+    type Job = Box<dyn FnOnce(&tokio::runtime::Runtime) + Send>;
+    static JOBS: Mutex<Option<std::sync::mpsc::Sender<Job>>> = Mutex::new(None);
+    fn start() -> Option<std::sync::mpsc::Sender<Job>> {
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        let spawned = std::thread::Builder::new()
+            .name("uinput-apply".to_owned())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(err) => {
+                        hbb_common::throttled_log!(
+                            UINPUT_APPLY_LOG_INTERVAL,
+                            error,
+                            "uinput apply thread: failed to build a runtime: {err}"
+                        );
+                        return;
+                    }
+                };
+                for job in rx {
+                    job(&rt);
+                }
+            });
+        match spawned {
+            Ok(_) => Some(tx),
+            Err(err) => {
+                hbb_common::throttled_log!(
+                    UINPUT_APPLY_LOG_INTERVAL,
+                    error,
+                    "failed to start the uinput apply thread: {err}"
+                );
+                None
+            }
+        }
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let job: Job = Box::new(move |rt| {
+        let _ = tx.send(job(rt));
+    });
+    let mut jobs = JOBS.lock().unwrap();
+    let job = match jobs.as_ref() {
+        Some(sender) => match sender.send(job) {
+            Ok(()) => return rx,
+            Err(std::sync::mpsc::SendError(job)) => job,
+        },
+        None => job,
+    };
+    *jobs = start();
+    if let Some(tx) = jobs.as_ref() {
+        let _ = tx.send(job);
+    }
+    rx
+}
+#[cfg(all(target_os = "linux", feature = "drm"))]
+pub(super) fn input_map_label(gen: u64, from_compositor: bool) -> u64 {
+    if from_compositor {
+        gen
+    } else {
+        u64::MAX
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "drm"))]
+pub(super) fn wayland_uinput_rect() -> Option<(i32, i32, i32, i32)> {
+    WAYLAND_UINPUT_RECT.lock().unwrap().rect
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn set_wayland_layout_baseline(baseline: Vec<scrap::wayland::display::DisplayRect>) {
+    WAYLAND_LAYOUT_DRIFTED.store(false, Ordering::Relaxed);
+    WAYLAND_LAYOUT.lock().unwrap().reset_baseline(baseline);
+}
+
+#[cfg(all(target_os = "linux", feature = "drm"))]
+pub(super) fn note_capturer_layout(
+    displays: &[hbb_common::platform::linux::WaylandDisplayInfo],
+    built_gen: u64,
+) {
+    if displays.is_empty() {
+        return;
+    }
+    let rects = scrap::wayland::display::logical_rects_of_displays(displays);
+    WAYLAND_LAYOUT.lock().unwrap().note_capturer(&rects, built_gen);
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn remap_wayland_uinput_coord(x: i32, y: i32) -> (i32, i32) {
+    if !WAYLAND_LAYOUT_DRIFTED.load(Ordering::Relaxed) {
+        return (x, y);
+    }
+    let lock = WAYLAND_LAYOUT.lock().unwrap();
+    scrap::wayland::display::remap_to_live_layout(x, y, &lock.baseline, &lock.live)
+}
+
+#[cfg(target_os = "linux")]
+fn refresh_wayland_uinput_rect_if_changed() {
+    if is_x11() || !crate::input_service::wayland_use_uinput() {
+        return;
+    }
+    {
+        let mut lock = WAYLAND_UINPUT_RECT.lock().unwrap();
+        if let Some(last_check) = lock.last_check {
+            if last_check.elapsed() < WAYLAND_LAYOUT_CHECK_INTERVAL {
+                return;
+            }
+        }
+        lock.last_check = Some(std::time::Instant::now());
+    }
+    let Some((rect, live_rects)) = scrap::wayland::display::get_layout_for_uinput_live() else {
+        return;
+    };
+    let (live_changed, mut drifted) = {
+        let mut layout = WAYLAND_LAYOUT.lock().unwrap();
+        #[cfg(feature = "drm")]
+        let snapshot_missing = scrap::wayland::display::wayland_snapshot_missing();
+        #[cfg(not(feature = "drm"))]
+        let snapshot_missing = false;
+        #[cfg(feature = "drm")]
+        let generation = scrap::wayland::display::wayland_snapshot_generation();
+        #[cfg(not(feature = "drm"))]
+        let generation = 0;
+        let live_changed = layout.edge(&live_rects, snapshot_missing, generation);
+        let drifted = !layout.baseline.is_empty()
+            && !live_rects.is_empty()
+            && layout.baseline != live_rects;
+        layout.observe(&live_rects);
+        (live_changed, drifted)
+    };
+    #[cfg(feature = "drm")]
+    {
+        static PROMOTION_OWED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        let blind_build = super::drm_capturer::take_unrotated_snapshot_pending();
+        if live_changed || blind_build {
+            PROMOTION_OWED.store(true, Ordering::Release);
+        }
+        if PROMOTION_OWED.load(Ordering::Acquire) && super::drm_capturer::is_available_cached() {
+            PROMOTION_OWED.store(false, Ordering::Release);
+            scrap::wayland::display::clear_wayland_displays_cache();
+            scrap::wayland::display::bump_layout_generation();
+            set_wayland_layout_baseline(live_rects.clone());
+            WAYLAND_LAYOUT.lock().unwrap().live = live_rects.clone();
+            drifted = false;
+        }
+    }
+    #[cfg(not(feature = "drm"))]
+    let _ = live_changed;
+    let drm_capture = crate::platform::linux::drm_capture_enabled();
+    #[cfg(feature = "drm")]
+    if drm_capture
+        && run_uinput_apply(move |rt| {
+            let mut range_ok = WAYLAND_UINPUT_RECT.lock().unwrap().rect == Some(rect);
+            if range_ok {
+                note_input_map_ready(scrap::wayland::display::wayland_snapshot_generation());
+            }
+            if crate::platform::linux::is_login_screen_wayland_cached() {
+                return;
+            }
+            if !range_ok {
+                let (minx, maxx, miny, maxy) = rect;
+                log::info!(
+                    "desktop layout changed, update mouse resolution: ({}, {}), ({}, {})",
+                    minx,
+                    maxx,
+                    miny,
+                    maxy
+                );
+                note_input_map_unknown();
+                match rt.block_on(async {
+                    timeout(
+                        3_000,
+                        crate::input_service::update_mouse_resolution(minx, maxx, miny, maxy),
+                    )
+                    .await
+                }) {
+                    Ok(Ok(())) => {
+                        WAYLAND_UINPUT_RECT.lock().unwrap().rect = Some(rect);
+                        note_input_map_adopted(
+                            scrap::wayland::display::wayland_snapshot_generation(),
+                        );
+                        range_ok = true;
+                    }
+                    Ok(Err(err)) => log::error!("Failed to update mouse resolution: {}", err),
+                    Err(err) => log::error!("Failed to update mouse resolution: {}", err),
+                }
+            }
+            WAYLAND_LAYOUT_DRIFTED.store(drifted && range_ok, Ordering::Relaxed);
+        })
+        .blocking_recv()
+        .is_err()
+    {
+        hbb_common::throttled_log!(
+            UINPUT_APPLY_LOG_INTERVAL,
+            error,
+            "Failed to check the uinput range: the uinput apply thread is gone"
+        );
+    }
+    if !drm_capture {
+        let mut range_ok = WAYLAND_UINPUT_RECT.lock().unwrap().rect == Some(rect);
+        if !range_ok {
+            let (minx, maxx, miny, maxy) = rect;
+            log::info!(
+                "desktop layout changed, update mouse resolution: ({}, {}), ({}, {})",
+                minx,
+                maxx,
+                miny,
+                maxy
+            );
+            match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => {
+                    match rt.block_on(async {
+                        timeout(
+                            3_000,
+                            crate::input_service::update_mouse_resolution(minx, maxx, miny, maxy),
+                        )
+                        .await
+                    }) {
+                        Ok(Ok(())) => {
+                            WAYLAND_UINPUT_RECT.lock().unwrap().rect = Some(rect);
+                            range_ok = true;
+                        }
+                        Ok(Err(err)) => log::error!("Failed to update mouse resolution: {}", err),
+                        Err(err) => log::error!("Failed to update mouse resolution: {}", err),
+                    }
+                }
+                Err(err) => {
+                    log::error!("Failed to build tokio runtime: {}", err);
+                }
+            }
+        }
+        WAYLAND_LAYOUT_DRIFTED.store(drifted && range_ok, Ordering::Relaxed);
+    }
+}
+
 // https://github.com/rustdesk/rustdesk/pull/8537
 static TEMP_IGNORE_DISPLAYS_CHANGED: AtomicBool = AtomicBool::new(false);
 
@@ -192,6 +553,21 @@ fn check_get_displays_changed_msg() -> Option<Message> {
     #[cfg(target_os = "linux")]
     {
         if !is_x11() {
+            #[cfg(feature = "drm")]
+            if super::drm_capturer::is_available_cached() {
+                let synced = !SYNC_DISPLAYS.lock().unwrap().displays.is_empty();
+                let stamped_before = scrap::wayland::display::wayland_failure_stamped();
+                if !synced || !scrap::wayland::display::wayland_lookup_suppressed() {
+                    if let Some(displays) = super::drm_capturer::get_display_infos() {
+                        if !synced
+                            || stamped_before
+                            || !scrap::wayland::display::wayland_lookup_suppressed()
+                        {
+                            SYNC_DISPLAYS.lock().unwrap().check_changed(&displays);
+                        }
+                    }
+                }
+            }
             return get_displays_msg();
         }
     }
@@ -233,6 +609,12 @@ fn run(sp: EmptyExtraFieldService) -> ResultType<()> {
             sp.send(msg_out);
             log::info!("Displays changed");
         }
+
+        #[cfg(target_os = "linux")]
+        if sp.has_subscribes() {
+            refresh_wayland_uinput_rect_if_changed();
+        }
+
         std::thread::sleep(Duration::from_millis(300));
     }
 
@@ -292,10 +674,34 @@ pub(super) fn get_display_info(idx: usize) -> Option<DisplayInfo> {
     SYNC_DISPLAYS.lock().unwrap().displays.get(idx).cloned()
 }
 
+#[cfg(all(target_os = "linux", feature = "drm"))]
+pub fn has_non_drm_backed_display() -> bool {
+    match super::drm_capturer::display_count_and_any_demoted() {
+        Some((count, any_demoted)) => {
+            count < SYNC_DISPLAYS.lock().unwrap().displays.len() || any_demoted
+        }
+        None => false,
+    }
+}
+
 // Display to DisplayInfo
 // The DisplayInfo is be sent to the peer.
 pub(super) fn check_update_displays(all: &Vec<Display>) {
     let _ = update_sync_displays(all);
+}
+
+#[inline]
+#[cfg(target_os = "linux")]
+fn wayland_has_compositor() -> bool {
+    #[cfg(feature = "drm")]
+    {
+        !crate::platform::linux::drm_capture_enabled()
+            || !crate::platform::linux::is_login_screen_wayland_cached()
+    }
+    #[cfg(not(feature = "drm"))]
+    {
+        true
+    }
 }
 
 /// Return the converted input snapshot while updating the shared display cache.
@@ -305,6 +711,7 @@ pub(super) fn update_sync_displays(all: &Vec<Display>) -> Vec<DisplayInfo> {
     #[cfg(target_os = "linux")]
     let use_logical_scale = !is_x11()
         && crate::is_server()
+        && wayland_has_compositor()
         && scrap::wayland::display::get_displays().displays.len() > 1;
     let displays = all
         .iter()
@@ -344,15 +751,6 @@ pub(super) fn update_sync_displays(all: &Vec<Display>) -> Vec<DisplayInfo> {
         .collect::<Vec<DisplayInfo>>();
     SYNC_DISPLAYS.lock().unwrap().check_changed(&displays);
     displays
-}
-
-#[cfg(target_os = "linux")]
-pub(super) fn set_wayland_uinput_rect(_rect: (i32, i32, i32, i32)) {}
-
-#[cfg(target_os = "linux")]
-pub(super) fn set_wayland_layout_baseline(
-    _baseline: Vec<scrap::wayland::display::DisplayRect>,
-) {
 }
 
 pub fn is_inited_msg() -> Option<Message> {

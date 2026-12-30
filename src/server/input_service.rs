@@ -392,19 +392,44 @@ fn run_cursor(sp: MouseCursorService, state: &mut StateCursor) -> ResultType<()>
     if let Some(hcursor) = crate::get_cursor()? {
         if hcursor != state.hcursor {
             let msg;
+            #[cfg(all(target_os = "linux", feature = "drm"))]
+            let mut drm_served_id = hcursor;
             if let Some(cached) = state.cached_cursor_data.get(&hcursor) {
                 super::log::trace!("Cursor data cached, hcursor: {}", hcursor);
                 msg = cached.clone();
             } else {
                 let mut data = crate::get_cursor_data(hcursor)?;
+                #[cfg(all(target_os = "linux", feature = "drm"))]
+                let cache_key = {
+                    drm_served_id = data.id;
+                    data.id
+                };
+                #[cfg(not(all(target_os = "linux", feature = "drm")))]
+                let cache_key = hcursor;
                 data.colors = hbb_common::compress::compress(&data.colors[..]).into();
                 let mut tmp = Message::new();
                 tmp.set_cursor_data(data);
                 msg = Arc::new(tmp);
-                state.cached_cursor_data.insert(hcursor, msg.clone());
-                super::log::trace!("Cursor data updated, hcursor: {}", hcursor);
+                #[cfg(all(target_os = "linux", feature = "drm"))]
+                {
+                    const CURSOR_CACHE_MAX: usize = 64;
+                    if state.cached_cursor_data.len() >= CURSOR_CACHE_MAX
+                        && super::drm_capturer::is_available_cached()
+                    {
+                        state.cached_cursor_data.clear();
+                    }
+                }
+                state.cached_cursor_data.insert(cache_key, msg.clone());
+                super::log::trace!("Cursor data updated, hcursor: {}", cache_key);
             }
-            state.hcursor = hcursor;
+            #[cfg(all(target_os = "linux", feature = "drm"))]
+            {
+                state.hcursor = drm_served_id;
+            }
+            #[cfg(not(all(target_os = "linux", feature = "drm")))]
+            {
+                state.hcursor = hcursor;
+            }
             sp.send_shared(msg.clone());
             state.cursor_data = msg;
         }
@@ -891,6 +916,60 @@ fn fix_modifiers(modifiers: &[EnumOrUnknown<ControlKey>], en: &mut Enigo, ck: i3
     }
 }
 
+/// The last ABSOLUTE peer-injected pointer position, in the post-remap uinput layout space, with
+/// when it was injected, a sequence number and the wayland snapshot generation it was mapped
+/// against. Only the uinput absolute path writes here.
+#[cfg(all(target_os = "linux", feature = "drm"))]
+static LATEST_PEER_ABS_POS: std::sync::Mutex<
+    Option<((i32, i32), std::time::Instant, u64, u64, u64)>,
+> = std::sync::Mutex::new(None);
+#[cfg(all(target_os = "linux", feature = "drm"))]
+static PEER_ABS_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// One absolute peer sample, as the calibration reads it.
+#[cfg(all(target_os = "linux", feature = "drm"))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PeerAbsSample {
+    pub pos: (i32, i32),
+    pub age_ms: u64,
+    pub seq: u64,
+    pub gen: u64,
+    pub map_epoch: u64,
+}
+
+#[cfg(all(target_os = "linux", feature = "drm"))]
+pub(crate) fn note_peer_absolute_move(x: i32, y: i32) {
+    let seq = PEER_ABS_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    let gen = scrap::wayland::display::wayland_snapshot_generation();
+    let map_epoch = super::display_service::input_map_epoch();
+    *LATEST_PEER_ABS_POS.lock().unwrap() =
+        Some(((x, y), std::time::Instant::now(), seq, gen, map_epoch));
+}
+
+#[cfg(all(target_os = "linux", feature = "drm"))]
+pub(crate) fn note_pointer_moved_without_absolute_sample() {
+    *LATEST_PEER_ABS_POS.lock().unwrap() = None;
+}
+
+#[cfg(all(target_os = "linux", feature = "drm"))]
+fn forget_sample_and_move<G>(lock: impl FnOnce() -> G, move_to: impl FnOnce(G)) {
+    let guard = lock();
+    note_pointer_moved_without_absolute_sample();
+    move_to(guard);
+}
+
+#[cfg(all(target_os = "linux", feature = "drm"))]
+pub(crate) fn last_peer_abs_sample() -> Option<PeerAbsSample> {
+    let (pos, at, seq, gen, map_epoch) = (*LATEST_PEER_ABS_POS.lock().unwrap())?;
+    Some(PeerAbsSample {
+        pos,
+        age_ms: at.elapsed().as_millis() as u64,
+        seq,
+        gen,
+        map_epoch,
+    })
+}
+
 // Update time to avoid send cursor position event to the peer.
 // See `run_pos` --> `set_cursor_position` --> `exclude`
 #[inline]
@@ -1049,12 +1128,26 @@ pub fn handle_mouse_simulation_(evt: &MouseEvent, conn: i32) {
     }
     match evt_type {
         MOUSE_TYPE_MOVE => {
-            en.mouse_move_to(evt.x, evt.y);
+            #[cfg(target_os = "linux")]
+            let uinput = wayland_use_uinput();
+            #[cfg(target_os = "linux")]
+            let (mx, my) = if uinput {
+                super::display_service::remap_wayland_uinput_coord(evt.x, evt.y)
+            } else {
+                (evt.x, evt.y)
+            };
+            #[cfg(not(target_os = "linux"))]
+            let (mx, my) = (evt.x, evt.y);
+            en.mouse_move_to(mx, my);
+            #[cfg(all(target_os = "linux", feature = "drm"))]
+            if uinput {
+                note_peer_absolute_move(mx, my);
+            }
             *LATEST_PEER_INPUT_CURSOR.lock().unwrap() = Input {
                 conn,
                 time: get_time(),
-                x: evt.x,
-                y: evt.y,
+                x: mx,
+                y: my,
             };
         }
         MOUSE_TYPE_DOWN => match buttons {
@@ -1850,6 +1943,9 @@ impl TemporaryMouseMoveHandle {
         let thread_handle = std::thread::spawn(move || {
             log::debug!("TemporaryMouseMoveHandle thread started");
             for (x, y) in rx {
+                #[cfg(feature = "drm")]
+                forget_sample_and_move(|| ENIGO.lock().unwrap(), |mut en| en.mouse_move_to(x, y));
+                #[cfg(not(feature = "drm"))]
                 ENIGO.lock().unwrap().mouse_move_to(x, y);
             }
             log::debug!("TemporaryMouseMoveHandle thread exiting");
