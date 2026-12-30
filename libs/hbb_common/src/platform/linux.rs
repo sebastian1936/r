@@ -401,6 +401,7 @@ fn transform_degrees(t: sctk::reexports::client::protocol::wl_output::Transform)
                 _ => 0,
             }
         }
+        _ => 0,
     }
 }
 
