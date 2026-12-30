@@ -630,7 +630,7 @@ fn init_displays() -> ResultType<()> {
                             let _box_capturer = Box::from_raw(cap_display_info.capturer.0);
                         }
                     }
-                    return Err(err);
+                    return Err(err.into());
                 }
             };
             let capturer = CapturerPtr(capturer);
