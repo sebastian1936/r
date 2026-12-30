@@ -151,10 +151,13 @@ pub(super) async fn check_init() -> ResultType<()> {
 
             let mut lock = CAP_DISPLAY_INFO.write().unwrap();
             if lock.is_empty() {
-                // Check if PipeWire is already initialized to prevent duplicate recorder creation
+                // Check if PipeWire is already initialized to prevent duplicate recorder creation.
+                // If CAP_DISPLAY_INFO is empty while this flag is set, a previous init failed
+                // after setting the flag; treat it as stale and retry instead of returning Ok
+                // with an empty map (which surfaces as "Failed to get capturer display info").
                 if *PIPEWIRE_INITIALIZED.read().unwrap() {
-                    log::warn!("wayland_diag: Preventing duplicate PipeWire initialization");
-                    return Ok(());
+                    log::warn!("wayland_diag: clearing stale PipeWire initialization flag");
+                    *PIPEWIRE_INITIALIZED.write().unwrap() = false;
                 }
 
                 let mut all = Display::all()?;
@@ -166,7 +169,6 @@ pub(super) async fn check_init() -> ResultType<()> {
                 }
                 log::debug!("Attempting to fix logical size with try_fix_logical_size()");
                 try_fix_logical_size(&mut all);
-                *PIPEWIRE_INITIALIZED.write().unwrap() = true;
                 let num = all.len();
                 let primary = super::display_service::get_primary_2(&all);
                 super::display_service::check_update_displays(&all);
@@ -189,12 +191,26 @@ pub(super) async fn check_init() -> ResultType<()> {
                     num_cpus::get()
                 );
 
-                // Create individual CapDisplayInfo for each display with its own capturer
+                // Create all capturers before publishing them into CAP_DISPLAY_INFO and
+                // marking PipeWire as initialized. On failure, nothing is left half-initialized
+                // so the next attempt can retry cleanly.
+                let mut created: Vec<(usize, *mut CapDisplayInfo)> = Vec::new();
                 for (idx, display) in all.into_iter().enumerate() {
-                    let capturer =
-                        Box::into_raw(Box::new(Capturer::new(display).with_context(|| {
-                            format!("Failed to create capturer for display {}", idx)
-                        })?));
+                    let capturer = match Capturer::new(display).with_context(|| {
+                        format!("Failed to create capturer for display {}", idx)
+                    }) {
+                        Ok(capturer) => Box::into_raw(Box::new(capturer)),
+                        Err(err) => {
+                            unsafe {
+                                for (_, addr) in created.drain(..) {
+                                    let cap_display_info = Box::from_raw(addr);
+                                    let _box_capturer =
+                                        Box::from_raw(cap_display_info.capturer.0);
+                                }
+                            }
+                            return Err(err);
+                        }
+                    };
                     let capturer = CapturerPtr(capturer);
 
                     let cap_display_info = Box::into_raw(Box::new(CapDisplayInfo {
@@ -206,8 +222,12 @@ pub(super) async fn check_init() -> ResultType<()> {
                         capturer,
                     }));
 
+                    created.push((idx, cap_display_info));
+                }
+                for (idx, cap_display_info) in created {
                     lock.insert(idx, cap_display_info as u64);
                 }
+                *PIPEWIRE_INITIALIZED.write().unwrap() = true;
             }
         }
     }
