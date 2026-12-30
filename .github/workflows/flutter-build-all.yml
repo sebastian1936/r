@@ -338,7 +338,6 @@ jobs:
 
   # The fallback for the flutter version, we use Sciter for 32bit Windows.
   build-for-windows-sciter:
-    if: ${{ false }}
     name: ${{ matrix.job.target }} (${{ matrix.job.os }})
     needs: [resolve-version]
     runs-on: ${{ matrix.job.os }}
