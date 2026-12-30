@@ -4,6 +4,7 @@
 仅在 CI runner 的工作区生效，不提交回仓库：
 - Cargo.toml / libs/portable/Cargo.toml：Rust crate 版本（exe --version、MSI ProductVersion）
 - flutter/pubspec.yaml：Flutter / Android 版本（Windows 文件版本、Android versionName/versionCode）
+- res/rpm*.spec：RPM 包元数据版本及产物文件名
 """
 import re
 import sys
@@ -42,6 +43,13 @@ def main() -> None:
         r"^version:\s*\S+",
         f"version: {version}+{build_number}",
     )
+    for spec in (
+        "res/rpm-flutter.spec",
+        "res/rpm-flutter-suse.spec",
+        "res/rpm.spec",
+        "res/rpm-suse.spec",
+    ):
+        patch_file(spec, r"^Version:\s*\S+", f"Version:    {version}")
 
 
 if __name__ == "__main__":
