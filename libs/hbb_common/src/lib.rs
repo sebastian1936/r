@@ -41,6 +41,9 @@ pub mod password_security;
 pub use chrono;
 pub use directories_next;
 pub use libc;
+pub use libloading;
+#[cfg(target_os = "linux")]
+pub use x11;
 pub mod keyboard;
 pub use base64;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]

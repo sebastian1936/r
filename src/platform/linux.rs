@@ -7,11 +7,12 @@ use hbb_common::{
     anyhow::anyhow,
     bail,
     config::Config,
-    libc::{c_char, c_int, c_long, c_void},
+    libc::{c_char, c_int, c_long, c_uint, c_void},
     log,
     message_proto::{DisplayInfo, Resolution},
     regex::{Captures, Regex},
 };
+use libxdo_sys::{self, xdo_t, Window};
 use std::{
     cell::RefCell,
     ffi::OsStr,
@@ -27,8 +28,6 @@ use std::{
 use terminfo::{capability as cap, Database};
 use users::{get_user_by_name, os::unix::UserExt};
 use wallpaper;
-
-type Xdo = *const c_void;
 
 pub const PA_SAMPLE_RATE: u32 = 48000;
 static mut UNMODIFIED: bool = true;
@@ -50,32 +49,14 @@ lazy_static::lazy_static! {
 }
 
 thread_local! {
-    static XDO: RefCell<Xdo> = RefCell::new(unsafe { xdo_new(std::ptr::null()) });
+    static XDO: RefCell<*mut xdo_t> = RefCell::new(unsafe {
+        let xdo = libxdo_sys::xdo_new(std::ptr::null());
+        if xdo.is_null() && *IS_X11 {
+            log::error!("Failed to initialize libxdo");
+        }
+        xdo
+    });
     static DISPLAY: RefCell<*mut c_void> = RefCell::new(unsafe { XOpenDisplay(std::ptr::null())});
-}
-
-extern "C" {
-    fn xdo_get_mouse_location(
-        xdo: Xdo,
-        x: *mut c_int,
-        y: *mut c_int,
-        screen_num: *mut c_int,
-    ) -> c_int;
-    fn xdo_new(display: *const c_char) -> Xdo;
-    fn xdo_get_active_window(xdo: Xdo, window: *mut *mut c_void) -> c_int;
-    fn xdo_get_window_location(
-        xdo: Xdo,
-        window: *mut c_void,
-        x: *mut c_int,
-        y: *mut c_int,
-        screen_num: *mut c_int,
-    ) -> c_int;
-    fn xdo_get_window_size(
-        xdo: Xdo,
-        window: *mut c_void,
-        width: *mut c_int,
-        height: *mut c_int,
-    ) -> c_int;
 }
 
 #[link(name = "X11")]
@@ -123,14 +104,19 @@ fn sleep_millis(millis: u64) {
 pub fn get_cursor_pos() -> Option<(i32, i32)> {
     let mut res = None;
     XDO.with(|xdo| {
-        if let Ok(xdo) = xdo.try_borrow_mut() {
+        if let Ok(xdo) = xdo.try_borrow() {
             if xdo.is_null() {
                 return;
             }
             let mut x: c_int = 0;
             let mut y: c_int = 0;
             unsafe {
-                xdo_get_mouse_location(*xdo, &mut x as _, &mut y as _, std::ptr::null_mut());
+                libxdo_sys::xdo_get_mouse_location(
+                    *xdo as *const _,
+                    &mut x as _,
+                    &mut y as _,
+                    std::ptr::null_mut(),
+                );
             }
             res = Some((x, y));
         }
@@ -143,22 +129,22 @@ pub fn reset_input_cache() {}
 pub fn get_focused_display(displays: Vec<DisplayInfo>) -> Option<usize> {
     let mut res = None;
     XDO.with(|xdo| {
-        if let Ok(xdo) = xdo.try_borrow_mut() {
+        if let Ok(xdo) = xdo.try_borrow() {
             if xdo.is_null() {
                 return;
             }
             let mut x: c_int = 0;
             let mut y: c_int = 0;
-            let mut width: c_int = 0;
-            let mut height: c_int = 0;
-            let mut window: *mut c_void = std::ptr::null_mut();
+            let mut width: c_uint = 0;
+            let mut height: c_uint = 0;
+            let mut window: Window = 0;
 
             unsafe {
-                if xdo_get_active_window(*xdo, &mut window) != 0 {
+                if libxdo_sys::xdo_get_active_window(*xdo as *const _, &mut window) != 0 {
                     return;
                 }
-                if xdo_get_window_location(
-                    *xdo,
+                if libxdo_sys::xdo_get_window_location(
+                    *xdo as *const _,
                     window,
                     &mut x as _,
                     &mut y as _,
@@ -167,11 +153,17 @@ pub fn get_focused_display(displays: Vec<DisplayInfo>) -> Option<usize> {
                 {
                     return;
                 }
-                if xdo_get_window_size(*xdo, window, &mut width as _, &mut height as _) != 0 {
+                if libxdo_sys::xdo_get_window_size(
+                    *xdo as *const _,
+                    window,
+                    &mut width as _,
+                    &mut height as _,
+                ) != 0
+                {
                     return;
                 }
-                let center_x = x + width / 2;
-                let center_y = y + height / 2;
+                let center_x = x + width as i32 / 2;
+                let center_y = y + height as i32 / 2;
                 res = displays.iter().position(|d| {
                     center_x >= d.x
                         && center_x < d.x + d.width
