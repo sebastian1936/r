@@ -747,5 +747,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("server-oss-not-support-tip", "注意：RustDesk 开源服务器(OSS server) 不包含此功能。"),
         ("input note here", "输入备注"),
         ("note-at-conn-end-tip", "在连接结束时请求备注"),
+        ("Use DRM screen capture", "使用 DRM 捕获屏幕"),
+        ("drm-capture-tip", "通过 RustDesk 服务直接从显卡捕获屏幕，不再弹出 Wayland 的屏幕共享确认，登录界面也可以使用。并非所有设备都支持；如果连接时仍然要求确认屏幕共享，请关闭此选项或改用 X11。更改此选项会断开当前会话。"),
     ].iter().cloned().collect();
 }

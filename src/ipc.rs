@@ -728,8 +728,14 @@ async fn handle(data: Data, stream: &mut Connection) {
                 if let Some(v) = value.get("privacy-mode-impl-key") {
                     crate::privacy_mode::switch(v);
                 }
+                #[cfg(all(target_os = "linux", feature = "drm"))]
+                let drm_capture_was_on = crate::platform::linux::drm_capture_enabled();
                 Config::set_options(value);
                 allow_err!(stream.send(&Data::Options(None)).await);
+                #[cfg(all(target_os = "linux", feature = "drm"))]
+                if crate::is_server() {
+                    crate::platform::linux::sync_drm_capture_to_service(drm_capture_was_on).await;
+                }
             }
         },
         Data::NatType(_) => {
